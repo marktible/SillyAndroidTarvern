@@ -12,6 +12,7 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Public
@@ -49,6 +50,7 @@ import java.util.Locale
 fun SettingsScreen(
     onOpenConnections: () -> Unit,
     onOpenPresets: () -> Unit,
+    onOpenExtensions: () -> Unit,
     onOpenPersonas: () -> Unit,
     onOpenLorebooks: () -> Unit,
     onOpenAppearance: () -> Unit,
@@ -129,6 +131,15 @@ fun SettingsScreen(
                     subtitle = activePreset?.let { "${it.name} • Temp ${"%.2f".format(it.settings.temperature)} • ${it.settings.maxTokens} tokens" } ?: "Default",
                     icon = Icons.Default.Tune,
                     onClick = onOpenPresets,
+                )
+                HorizontalDivider(Modifier.padding(start = 68.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                val ext = settings.extensions
+                val summaryStatus = if (ext.summary.enabled) "Memory On (${ext.summary.style.label})" else "Memory Off"
+                SettingsItem(
+                    title = "Extensions & Story Memory",
+                    subtitle = "$summaryStatus • Quick Replies, Regex & Modules",
+                    icon = Icons.Default.Extension,
+                    onClick = onOpenExtensions,
                 )
             }
 

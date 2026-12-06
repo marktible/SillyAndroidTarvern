@@ -7,20 +7,27 @@ import com.sillyandroid.tavern.data.AuthorNote
 import com.sillyandroid.tavern.data.CardIO
 import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.ChatMeta
+import com.sillyandroid.tavern.data.ChatSummary
+import com.sillyandroid.tavern.data.ExtensionSettings
 import com.sillyandroid.tavern.data.GenerationSettings
 import com.sillyandroid.tavern.data.Lorebook
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.data.Persona
+import com.sillyandroid.tavern.data.PromptExtension
+import com.sillyandroid.tavern.data.RegexScript
+import com.sillyandroid.tavern.data.SummarySettings
 import com.sillyandroid.tavern.data.WiLogic
 import com.sillyandroid.tavern.data.WiPosition
 import com.sillyandroid.tavern.data.WorldEntry
 import com.sillyandroid.tavern.data.WorldInfoSettings
 import com.sillyandroid.tavern.engine.AiCreator
+import com.sillyandroid.tavern.engine.ContextSummarizer
 import com.sillyandroid.tavern.engine.GenType
 import com.sillyandroid.tavern.engine.MacroContext
 import com.sillyandroid.tavern.engine.Macros
 import com.sillyandroid.tavern.engine.PromptBuilder
 import com.sillyandroid.tavern.engine.PromptInput
+import com.sillyandroid.tavern.engine.RegexEngine
 import com.sillyandroid.tavern.engine.WorldInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -213,5 +220,57 @@ class EngineTests {
         val raw = "Sure! Here is your card:\n```json\n{\"name\": \"Lyra\", \"description\": \"A starlight weaver.\"}\n```\nEnjoy!"
         val obj = AiCreator.extractJsonObject(raw)
         assertEquals("Lyra", obj["name"].toString().trim('"'))
+    }
+
+    @Test
+    fun contextSummarizerAutoTriggersAndRespectsFreeze() {
+        val msgs = (1..15).map { i -> Message(name = if (i % 2 == 0) "User" else "Seraphina", isUser = i % 2 == 0, swipes = listOf("Turn $i")) }
+        val cfg = SummarySettings(enabled = true, autoSummarize = true, everyNMessages = 10, keepRecentMessages = 4)
+        // 15 - 4 = 11 eligible >= 10 -> should trigger
+        assertTrue(ContextSummarizer.shouldAutoSummarize(ChatMeta(), msgs, cfg, contextSize = 16384))
+        // Frozen -> must not trigger
+        assertFalse(ContextSummarizer.shouldAutoSummarize(ChatMeta(summary = ChatSummary(frozen = true)), msgs, cfg, contextSize = 16384))
+        // Already summarized up to 10 -> only 1 new message -> must not trigger yet
+        assertFalse(ContextSummarizer.shouldAutoSummarize(ChatMeta(summary = ChatSummary(summarizedUpTo = 10)), msgs, cfg, contextSize = 16384))
+    }
+
+    @Test
+    fun extensionsInjectSummaryWorldInfoScanAndRegex() {
+        val c = Character(name = "Seraphina")
+        val meta = ChatMeta(
+            characterId = c.id,
+            summary = ChatSummary(content = "They discovered the Obsidian Key in the sunken vault.", summarizedUpTo = 12),
+        )
+        val ext = ExtensionSettings(
+            summary = SummarySettings(enabled = true, position = 0, scanForWorldInfo = true),
+            promptExtensions = listOf(PromptExtension(name = "Pacing", prompt = "Stay vivid.", position = 1, depth = 1, enabled = true)),
+        )
+        val lore = listOf(Lorebook(name = "World", entries = listOf(WorldEntry(uid = 1, key = listOf("obsidian key"), content = "The Obsidian Key opens the sky gate."))))
+        val built = PromptBuilder.build(
+            PromptInput(
+                type = GenType.NORMAL,
+                character = c,
+                persona = Persona(name = "User"),
+                chat = meta,
+                history = listOf(Message(name = "User", isUser = true, swipes = listOf("What next?"))),
+                settings = GenerationSettings(),
+                wiSettings = WorldInfoSettings(),
+                extensions = ext,
+                lorebooks = lore,
+                model = "test",
+                supportsPrefill = false,
+            )
+        )
+        val all = built.messages.joinToString("\n") { it.content }
+        assertTrue("Summary should be injected", all.contains("Obsidian Key"))
+        assertTrue("Lorebook should trigger from summary keyword", all.contains("opens the sky gate"))
+        assertTrue("Prompt extension should be injected", all.contains("Stay vivid."))
+
+        val cleaned = RegexEngine.apply(
+            "OOC: Hello there!",
+            listOf(RegexScript(pattern = "^OOC:\\s*", replacement = "", applyToAi = true, enabled = true)),
+            isUser = false,
+        )
+        assertEquals("Hello there!", cleaned)
     }
 }

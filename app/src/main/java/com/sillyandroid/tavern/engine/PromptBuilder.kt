@@ -3,6 +3,7 @@ package com.sillyandroid.tavern.engine
 import com.sillyandroid.tavern.data.AuthorNote
 import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.ChatMeta
+import com.sillyandroid.tavern.data.ExtensionSettings
 import com.sillyandroid.tavern.data.GenerationSettings
 import com.sillyandroid.tavern.data.Group
 import com.sillyandroid.tavern.data.Lorebook
@@ -41,6 +42,7 @@ data class PromptInput(
     val history: List<Message>,
     val settings: GenerationSettings,
     val wiSettings: WorldInfoSettings,
+    val extensions: ExtensionSettings = ExtensionSettings(),
     val lorebooks: List<Lorebook>,
     val model: String,
     val supportsPrefill: Boolean,
@@ -91,8 +93,16 @@ object PromptBuilder {
         )
         val m: (String) -> String = { Macros.substitute(it, ctx) }
 
+        // ---------------------------------------------------------- summary & prompt extensions
+        val sumCfg = input.extensions.summary
+        val summaryText = if (sumCfg.enabled && input.chat.summary.content.isNotBlank()) {
+            m(ContextSummarizer.formatForPrompt(input.chat.summary.content, sumCfg.template))
+        } else ""
+        val activePromptExts = input.extensions.promptExtensions.filter { it.enabled && it.prompt.isNotBlank() }
+
         // ---------------------------------------------------------- world info
-        val scanTexts = visible.asReversed().map { if (input.wiSettings.includeNames) "${it.name}: ${it.text}" else it.text }
+        val baseScanTexts = visible.asReversed().map { if (input.wiSettings.includeNames) "${it.name}: ${it.text}" else it.text }
+        val scanTexts = if (summaryText.isNotBlank() && sumCfg.scanForWorldInfo) baseScanTexts + summaryText else baseScanTexts
         val budgetTotal = s.contextSize - s.maxTokens
         val allEntries = input.lorebooks.flatMap { it.entries }
         val wi = WorldInfo.scan(allEntries, scanTexts, input.wiSettings, budgetTotal * input.wiSettings.budgetPercent / 100, m)
@@ -131,6 +141,10 @@ object PromptBuilder {
         // ---------------------------------------------------------- depth injections
         val injections = mutableListOf<DepthInjection>()
         if (anText.isNotBlank() && note.position == 1) injections += DepthInjection(note.depth, note.role, anText)
+        if (summaryText.isNotBlank() && sumCfg.position == 1) injections += DepthInjection(sumCfg.depth, sumCfg.role, summaryText, order = 50)
+        activePromptExts.filter { it.position == 1 }.forEach { ext ->
+            injections += DepthInjection(ext.depth, ext.role, m(ext.prompt), order = 90)
+        }
         if (c.depthPrompt.prompt.isNotBlank()) injections += DepthInjection(c.depthPrompt.depth, c.depthPrompt.role, m(c.depthPrompt.prompt))
         if (input.persona.position == 4 && personaText.isNotBlank()) injections += DepthInjection(input.persona.depth, input.persona.role, personaText)
         injections += wi.depth
@@ -142,6 +156,7 @@ object PromptBuilder {
         val after = mutableListOf<Slot>()    // after chat history
         var seenHistory = false
         var examplesIndex = -1
+        if (summaryText.isNotBlank() && sumCfg.position == 2) before += Slot("Story Memory (Summary)", sumCfg.role, summaryText)
         if (anText.isNotBlank() && note.position == 2) before += Slot("Author's Note", "system", anText)
         for (p in prompts) {
             if (!p.enabled) continue
@@ -151,6 +166,10 @@ object PromptBuilder {
             when (p.identifier) {
                 PromptIds.MAIN -> {
                     if (mainText.isNotBlank()) target += Slot("Main Prompt", p.role, mainText)
+                    if (summaryText.isNotBlank() && sumCfg.position == 0) target += Slot("Story Memory (Summary)", sumCfg.role, summaryText)
+                    activePromptExts.filter { it.position == 0 }.forEach { ext ->
+                        target += Slot(ext.name, ext.role, m(ext.prompt))
+                    }
                     if (anText.isNotBlank() && note.position == 0) target += Slot("Author's Note", "system", anText)
                 }
                 PromptIds.JAILBREAK -> if (jbText.isNotBlank()) target += Slot("Post-History Instructions", p.role, jbText)
@@ -170,6 +189,9 @@ object PromptBuilder {
 
         // ---------------------------------------------------------- tail prompts (type specific)
         val tail = mutableListOf<Slot>()
+        activePromptExts.filter { it.position == 2 }.forEach { ext ->
+            tail += Slot(ext.name, ext.role, m(ext.prompt))
+        }
         if (isGroup && input.type != GenType.IMPERSONATE && s.groupNudgePrompt.isNotBlank())
             tail += Slot("Group Nudge", "system", m(s.groupNudgePrompt))
         if (input.type == GenType.IMPERSONATE && s.impersonationPrompt.isNotBlank())

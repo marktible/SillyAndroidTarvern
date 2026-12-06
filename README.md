@@ -19,6 +19,9 @@ A native Android (Kotlin + Jetpack Compose + Material 3) roleplay client inspire
 - **Browse Online & Multi-Server Import**:
   - Toggle between built-in catalogs (**Chub.ai**, **WyvernChat**, **RisuRealm**) or add your own custom server URL.
   - Paste URLs from Chub.ai, Pygmalion.chat, RisuRealm, AICharacterCards, JanitorAI/JannyAI, GitHub, or any direct `.png` / `.json`.
+- **Extensions & Smart Roleplay Context Summarization**:
+  - Rolling incremental **Story Memory** enabled by default (Smart Roleplay, Concise Narrative, or Bullet Chronicles) — tracks plot events, relationships, promises/inventory, and current scene across long chats, with optional dedicated summary API connection, freeze toggle, manual edit/rebuild, and World Info scanning.
+  - Built-in **Quick Replies**, **Regex Scripts**, and toggleable **Roleplay Modules** (RP Immersion Guard, Scene Status Tracker, plus custom JSON modules).
 - **AI Creator**:
   - Let your connected AI generate Characters, Lorebooks, Lore Entries, or Personas from an idea — or 1-tap **Auto-Generate**.
 - **Full Backup & Restore**: One-tap `.zip` backup/restore of all local data.

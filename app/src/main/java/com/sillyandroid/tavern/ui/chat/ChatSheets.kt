@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
@@ -33,11 +34,13 @@ import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -67,13 +70,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
 import com.sillyandroid.tavern.data.AuthorNote
+import com.sillyandroid.tavern.data.ChatSummary
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.engine.BuiltPrompt
 import com.sillyandroid.tavern.engine.Tokens
 import com.sillyandroid.tavern.ui.components.ConfirmDialog
 import com.sillyandroid.tavern.ui.components.LabeledField
 import com.sillyandroid.tavern.ui.components.SectionHeader
+import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SliderRow
+import com.sillyandroid.tavern.ui.components.SwitchRow
 import com.sillyandroid.tavern.ui.components.TextInputDialog
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -180,6 +186,7 @@ fun MessageActionSheet(
 fun ChatToolsSheet(
     state: ChatUiState,
     onDismiss: () -> Unit,
+    onSummary: () -> Unit,
     onAuthorNote: () -> Unit,
     onChatHistory: () -> Unit,
     onNewChat: () -> Unit,
@@ -211,6 +218,13 @@ fun ChatToolsSheet(
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
+            SheetRow(
+                Icons.Default.Psychology,
+                "Story Memory (Summarize)",
+                if (meta.summary.content.isNotBlank()) "Covers ${meta.summary.summarizedUpTo} msgs • ~${Tokens.estimate(meta.summary.content)} tokens"
+                else "Auto-tracks plot, relationships & scene across long chats",
+                onClick = onSummary,
+            )
             SheetRow(
                 Icons.Default.EditNote,
                 "Author's Note",
@@ -556,6 +570,122 @@ fun QuickSamplersSheet(
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onOpenConnections, modifier = Modifier.weight(1f)) { Text("API Setup") }
                 Button(onClick = onOpenAllPresets, modifier = Modifier.weight(1f)) { Text("All Prompts & Samplers") }
+            }
+        }
+    }
+}
+
+/* ==============================================================================================
+ * Story Memory / Context Summary Sheet
+ * ============================================================================================ */
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SummarySheet(
+    summary: ChatSummary,
+    totalVisibleMessages: Int,
+    isSummarizing: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (ChatSummary) -> Unit,
+    onSummarizeNow: (fullRebuild: Boolean) -> Unit,
+) {
+    var content by remember(summary.content) { mutableStateOf(summary.content) }
+    var frozen by remember(summary.frozen) { mutableStateOf(summary.frozen) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Story Memory", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        if (summary.content.isNotBlank()) "Summarized up to message ${summary.summarizedUpTo}/$totalVisibleMessages"
+                        else "No summary yet • $totalVisibleMessages messages in chat",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = {
+                    onSave(summary.copy(content = content.trim(), frozen = frozen))
+                    onDismiss()
+                }) { Text("Save") }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = { onSummarizeNow(false) },
+                    enabled = !isSummarizing && totalVisibleMessages > 0,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    if (isSummarizing) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Summarizing...")
+                    } else {
+                        Icon(Icons.Default.AutoAwesome, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (summary.content.isBlank()) "Summarize Now" else "Update Memory")
+                    }
+                }
+                if (summary.content.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { onSummarizeNow(true) },
+                        enabled = !isSummarizing && totalVisibleMessages > 0,
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Default.Refresh, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Rebuild")
+                    }
+                }
+            }
+
+            LabeledField(
+                label = "Active Memory (injected into prompt)",
+                value = content,
+                onChange = { content = it },
+                minLines = 6,
+                maxLines = 16,
+                showTokens = true,
+                placeholder = "Story So Far, Relationships, Key Facts & Items, Current Scene...",
+                help = "You can freely edit this memory anytime to correct details or steer continuity.",
+            )
+
+            Spacer(Modifier.height(6.dp))
+            SettingsCard {
+                SwitchRow(
+                    title = "Freeze memory for this chat",
+                    subtitle = "Keep this exact summary without auto-updating",
+                    checked = frozen,
+                    onChange = {
+                        frozen = it
+                        onSave(summary.copy(content = content.trim(), frozen = it))
+                    },
+                )
+            }
+
+            if (content.isNotBlank()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = {
+                        content = ""
+                        onSave(ChatSummary(content = "", summarizedUpTo = 0, frozen = frozen))
+                    }) {
+                        Icon(Icons.Default.Delete, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Clear Memory", color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         }
     }

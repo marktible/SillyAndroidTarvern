@@ -170,6 +170,7 @@ fun ChatScreen(
     var showQuickBar by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
     var showQuickSamplers by remember { mutableStateOf(false) }
+    var showSummarySheet by remember { mutableStateOf(false) }
     var showAuthorNote by remember { mutableStateOf(false) }
     var showChatHistory by remember { mutableStateOf(false) }
     var showPromptInspector by remember { mutableStateOf(false) }
@@ -223,6 +224,7 @@ fun ChatScreen(
     val subtitle = when {
         activeConn == null -> "Tap to connect an API"
         state.isGenerating -> if (state.isImpersonating) "Writing as ${persona.name}..." else "Thinking..."
+        state.isSummarizing -> "Updating story memory..."
         state.group != null -> "${state.groupMembers.size} members • ${activeConn.model.substringAfterLast('/')}"
         else -> activeConn.model.substringAfterLast('/').ifBlank { activeConn.provider.label }
     }
@@ -254,14 +256,14 @@ fun ChatScreen(
                         Column {
                             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (state.isGenerating) {
+                                if (state.isGenerating || state.isSummarizing) {
                                     PulseDot(size = 6.dp)
                                     Spacer(Modifier.width(6.dp))
                                 }
                                 Text(
                                     subtitle,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (activeConn == null || state.isGenerating) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (activeConn == null || state.isGenerating || state.isSummarizing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -400,6 +402,26 @@ fun ChatScreen(
                 }
             }
 
+            // Quick Replies bar (when Quick Replies extension is enabled)
+            val enabledQuickReplies = remember(settings.extensions) {
+                if (settings.extensions.quickRepliesEnabled) settings.extensions.quickReplies.filter { it.enabled && it.label.isNotBlank() }
+                else emptyList()
+            }
+            if (enabledQuickReplies.isNotEmpty() && !showQuickBar) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(enabledQuickReplies, key = { it.id }) { qr ->
+                        AssistChip(
+                            onClick = { vm.triggerQuickReply(qr) },
+                            enabled = !state.isGenerating || !qr.autoSend,
+                            label = { Text(qr.label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+            }
+
             // Expandable quick actions grid (zero-scroll 3x2)
             AnimatedVisibility(
                 visible = showQuickBar,
@@ -411,6 +433,7 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     val noteActive = state.meta?.authorNote?.content?.isNotBlank() == true
+                    val memoryActive = state.meta?.summary?.content?.isNotBlank() == true
                     Column(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -440,6 +463,13 @@ fun ChatScreen(
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             QuickActionTile(
+                                icon = Icons.Default.Psychology,
+                                label = if (memoryActive) "Memory •" else "Memory",
+                                highlighted = memoryActive,
+                                onClick = { showQuickBar = false; showSummarySheet = true },
+                                modifier = Modifier.weight(1f),
+                            )
+                            QuickActionTile(
                                 icon = Icons.Default.EditNote,
                                 label = if (noteActive) "Note •" else "Author's Note",
                                 highlighted = noteActive,
@@ -450,16 +480,6 @@ fun ChatScreen(
                                 icon = Icons.Default.Person,
                                 label = "Narrator",
                                 onClick = { showQuickBar = false; showNarratorDialog = true },
-                                modifier = Modifier.weight(1f),
-                            )
-                            QuickActionTile(
-                                icon = Icons.Default.BugReport,
-                                label = "Prompt",
-                                onClick = {
-                                    showQuickBar = false
-                                    vm.inspectCurrentPrompt()
-                                    showPromptInspector = true
-                                },
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -608,6 +628,7 @@ fun ChatScreen(
         ChatToolsSheet(
             state = state,
             onDismiss = { showToolsSheet = false },
+            onSummary = { showToolsSheet = false; showSummarySheet = true },
             onAuthorNote = { showToolsSheet = false; showAuthorNote = true },
             onChatHistory = { showToolsSheet = false; showChatHistory = true },
             onNewChat = {
@@ -642,6 +663,17 @@ fun ChatScreen(
                 showToolsSheet = false
                 importJsonlLauncher.launch(arrayOf("application/*", "text/*"))
             },
+        )
+    }
+
+    if (showSummarySheet && state.meta != null) {
+        SummarySheet(
+            summary = state.meta!!.summary,
+            totalVisibleMessages = state.messages.count { !it.hidden },
+            isSummarizing = state.isSummarizing,
+            onDismiss = { showSummarySheet = false },
+            onSave = { vm.updateSummary(it) },
+            onSummarizeNow = { full -> vm.summarizeNow(full) },
         )
     }
 

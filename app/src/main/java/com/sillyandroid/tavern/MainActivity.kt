@@ -56,6 +56,7 @@ import com.sillyandroid.tavern.ui.home.ChatsScreen
 import com.sillyandroid.tavern.ui.onboarding.SetupGuideScreen
 import com.sillyandroid.tavern.ui.settings.AppearanceScreen
 import com.sillyandroid.tavern.ui.settings.ConnectionsScreen
+import com.sillyandroid.tavern.ui.settings.ExtensionsScreen
 import com.sillyandroid.tavern.ui.settings.LorebookEditorScreen
 import com.sillyandroid.tavern.ui.settings.LorebooksScreen
 import com.sillyandroid.tavern.ui.settings.PersonasScreen
@@ -226,6 +227,7 @@ private fun TavernRoot() {
                     SettingsScreen(
                         onOpenConnections = { nav.navigate("connections") },
                         onOpenPresets = { nav.navigate("presets") },
+                        onOpenExtensions = { nav.navigate("extensions") },
                         onOpenPersonas = { nav.navigate("personas") },
                         onOpenLorebooks = { nav.navigate("lorebooks") },
                         onOpenAppearance = { nav.navigate("appearance") },
@@ -298,6 +300,7 @@ private fun TavernRoot() {
                         onOpenOnlineImport = { openOnlineImport("characters") },
                     )
                 }
+                composable("extensions") { ExtensionsScreen(onBack = { nav.popBackStack() }) }
                 composable("personas") { PersonasScreen(onBack = { nav.popBackStack() }) }
                 composable("lorebooks") {
                     LorebooksScreen(

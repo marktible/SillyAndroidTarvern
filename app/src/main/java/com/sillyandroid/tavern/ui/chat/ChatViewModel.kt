@@ -10,16 +10,20 @@ import com.sillyandroid.tavern.data.AuthorNote
 import com.sillyandroid.tavern.data.CardIO
 import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.ChatMeta
+import com.sillyandroid.tavern.data.ChatSummary
 import com.sillyandroid.tavern.data.Group
 import com.sillyandroid.tavern.data.Lorebook
 import com.sillyandroid.tavern.data.Message
+import com.sillyandroid.tavern.data.QuickReply
 import com.sillyandroid.tavern.data.newId
 import com.sillyandroid.tavern.engine.BuiltPrompt
+import com.sillyandroid.tavern.engine.ContextSummarizer
 import com.sillyandroid.tavern.engine.GenType
 import com.sillyandroid.tavern.engine.MacroContext
 import com.sillyandroid.tavern.engine.Macros
 import com.sillyandroid.tavern.engine.PromptBuilder
 import com.sillyandroid.tavern.engine.PromptInput
+import com.sillyandroid.tavern.engine.RegexEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +43,7 @@ data class ChatUiState(
     val composer: String = "",
     val isGenerating: Boolean = false,
     val isImpersonating: Boolean = false,
+    val isSummarizing: Boolean = false,
     val streamingMessageId: String? = null,
     val error: String? = null,
     val lastBuiltPrompt: BuiltPrompt? = null,
@@ -54,6 +59,7 @@ class ChatViewModel : ViewModel() {
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var genJob: Job? = null
+    private var summaryJob: Job? = null
 
     fun load(chatId: String) {
         if (_state.value.chatId == chatId && _state.value.meta != null) {
@@ -112,10 +118,12 @@ class ChatViewModel : ViewModel() {
         val persona = chatService.personaFor(meta)
 
         if (raw.isNotEmpty()) {
+            val ext = repo.settings.value.extensions
+            val processed = if (ext.regexEnabled) RegexEngine.apply(raw, ext.regexScripts, isUser = true) else raw
             val userMsg = Message(
                 name = persona.name,
                 isUser = true,
-                swipes = listOf(raw),
+                swipes = listOf(processed),
             )
             val updated = st.messages + userMsg
             _state.update { it.copy(messages = updated, composer = "", error = null) }
@@ -164,9 +172,13 @@ class ChatViewModel : ViewModel() {
                 addNarratorMessage("Rolled $expr: **$res**", hidden = false)
                 return true
             }
+            "/summarize", "/memory" -> {
+                summarizeNow(fullRebuild = arg.equals("full", ignoreCase = true))
+                return true
+            }
             "/help" -> {
                 _state.update {
-                    it.copy(statusHint = "Commands: /sys <text>, /comment <hidden>, /note <text>, /continue, /impersonate, /regen, /roll 1d20")
+                    it.copy(statusHint = "Commands: /sys <text>, /comment <hidden>, /note <text>, /summarize, /continue, /impersonate, /regen, /roll 1d20")
                 }
                 return true
             }
@@ -391,6 +403,7 @@ class ChatViewModel : ViewModel() {
                 history = historyForPrompt,
                 settings = preset,
                 wiSettings = repo.settings.value.worldInfo,
+                extensions = repo.settings.value.extensions,
                 lorebooks = lorebooks,
                 model = conn.model,
                 supportsPrefill = supportsPrefill,
@@ -435,10 +448,14 @@ class ChatViewModel : ViewModel() {
                 if (type == GenType.IMPERSONATE) {
                     _state.update { it.copy(composer = finalClean.trim(), isGenerating = false, isImpersonating = false, streamingMessageId = null) }
                 } else if (targetMsgId != null) {
-                    val assembled = assembleOutput(type, continueBaseText, prefillPrefix, finalClean, isContinuePrefill)
+                    val assembledRaw = assembleOutput(type, continueBaseText, prefillPrefix, finalClean, isContinuePrefill)
+                    val ext = repo.settings.value.extensions
+                    val assembled = if (ext.regexEnabled) RegexEngine.apply(assembledRaw, ext.regexScripts, isUser = false) else assembledRaw
                     updateMessageInState(targetMsgId) { m -> m.withText(assembled).withReasoning(finalReason) }
                     _state.update { it.copy(isGenerating = false, isImpersonating = false, streamingMessageId = null) }
-                    persist(meta, _state.value.messages)
+                    val latestMeta = _state.value.meta ?: meta
+                    persist(latestMeta, _state.value.messages)
+                    maybeAutoSummarize()
                 }
             } catch (_: CancellationException) {
                 // Handled by stopGeneration
@@ -547,6 +564,92 @@ class ChatViewModel : ViewModel() {
         viewModelScope.launch { repo.saveChatMeta(updated) }
     }
 
+    fun updateSummary(summary: ChatSummary) {
+        val meta = _state.value.meta ?: return
+        val updated = meta.copy(summary = summary)
+        _state.update { it.copy(meta = updated) }
+        viewModelScope.launch { repo.saveChatMeta(updated) }
+    }
+
+    fun summarizeNow(fullRebuild: Boolean = false) {
+        val st = _state.value
+        val meta = st.meta ?: return
+        if (st.isSummarizing) return
+        val summarySettings = repo.settings.value.extensions.summary
+        val persona = chatService.personaFor(meta)
+        val charName = st.character?.name ?: st.group?.name ?: "Character"
+        _state.update { it.copy(isSummarizing = true) }
+        summaryJob?.cancel()
+        summaryJob = viewModelScope.launch {
+            runCatching {
+                ContextSummarizer.summarize(
+                    meta = meta,
+                    messages = st.messages,
+                    charName = charName,
+                    userName = persona.name,
+                    settings = summarySettings,
+                    fullRebuild = fullRebuild,
+                    includeRecent = true,
+                )
+            }.onSuccess { updatedSummary ->
+                val curMeta = _state.value.meta ?: meta
+                val updatedMeta = curMeta.copy(summary = updatedSummary)
+                _state.update { it.copy(meta = updatedMeta, isSummarizing = false, statusHint = "Story memory updated") }
+                repo.saveChatMeta(updatedMeta)
+            }.onFailure { e ->
+                _state.update { it.copy(isSummarizing = false, error = "Summarize failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun maybeAutoSummarize() {
+        val st = _state.value
+        val meta = st.meta ?: return
+        if (st.isSummarizing) return
+        val sumSettings = repo.settings.value.extensions.summary
+        val contextSize = repo.activePreset().settings.contextSize
+        if (!ContextSummarizer.shouldAutoSummarize(meta, st.messages, sumSettings, contextSize)) return
+        val persona = chatService.personaFor(meta)
+        val charName = st.character?.name ?: st.group?.name ?: "Character"
+        _state.update { it.copy(isSummarizing = true) }
+        summaryJob = viewModelScope.launch {
+            runCatching {
+                ContextSummarizer.summarize(
+                    meta = meta,
+                    messages = st.messages,
+                    charName = charName,
+                    userName = persona.name,
+                    settings = sumSettings,
+                    fullRebuild = false,
+                    includeRecent = false,
+                )
+            }.onSuccess { updatedSummary ->
+                val curMeta = _state.value.meta ?: meta
+                val updatedMeta = curMeta.copy(summary = updatedSummary)
+                _state.update { it.copy(meta = updatedMeta, isSummarizing = false) }
+                repo.saveChatMeta(updatedMeta)
+            }.onFailure {
+                _state.update { it.copy(isSummarizing = false) }
+            }
+        }
+    }
+
+    fun triggerQuickReply(qr: QuickReply) {
+        val st = _state.value
+        val meta = st.meta ?: return
+        val persona = chatService.personaFor(meta)
+        val charName = st.character?.name ?: st.group?.name ?: "Character"
+        val resolved = Macros.substitute(qr.message, MacroContext(user = persona.name, char = charName))
+        if (qr.autoSend && !st.isGenerating) {
+            _state.update { it.copy(composer = resolved) }
+            send()
+        } else {
+            val cur = st.composer
+            val next = if (cur.isBlank()) resolved else "$cur $resolved"
+            _state.update { it.copy(composer = next) }
+        }
+    }
+
     fun updateScenarioOverride(scenario: String) {
         val meta = _state.value.meta ?: return
         val updated = meta.copy(scenarioOverride = scenario)
@@ -603,6 +706,7 @@ class ChatViewModel : ViewModel() {
                     groupId = meta.groupId,
                     createdAt = parsed.createdAt,
                     authorNote = parsed.authorNote,
+                    summary = if (parsed.summary.isNotBlank()) ChatSummary(content = parsed.summary, summarizedUpTo = parsed.messages.size) else ChatSummary(),
                     scenarioOverride = parsed.scenario,
                 )
                 repo.saveChat(newMeta, parsed.messages)
@@ -635,6 +739,7 @@ class ChatViewModel : ViewModel() {
                 history = st.messages,
                 settings = preset,
                 wiSettings = repo.settings.value.worldInfo,
+                extensions = repo.settings.value.extensions,
                 lorebooks = lorebooks,
                 model = conn?.model.orEmpty(),
                 supportsPrefill = conn?.provider?.type == ApiType.CLAUDE || conn?.extendedSamplers == true,

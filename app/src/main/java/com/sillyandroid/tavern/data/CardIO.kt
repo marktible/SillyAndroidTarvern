@@ -392,6 +392,13 @@ object CardIO {
                 put("note_depth", meta.authorNote.depth)
                 put("note_role", roleNum(meta.authorNote.role))
                 if (meta.scenarioOverride.isNotBlank()) put("scenario", meta.scenarioOverride)
+                if (meta.summary.content.isNotBlank()) {
+                    putJsonObject("extensions") {
+                        putJsonObject("memory") {
+                            put("summary", meta.summary.content)
+                        }
+                    }
+                }
             }
         }
         sb.append(AppJson.encodeToString(JsonObject.serializer(), header)).append('\n')
@@ -425,13 +432,20 @@ object CardIO {
         return sb.toString()
     }
 
-    data class ImportedChat(val authorNote: AuthorNote, val scenario: String, val messages: List<Message>, val createdAt: Long)
+    data class ImportedChat(
+        val authorNote: AuthorNote,
+        val scenario: String,
+        val summary: String,
+        val messages: List<Message>,
+        val createdAt: Long,
+    )
 
     fun importChatJsonl(text: String, characterIdForName: (String) -> String?): ImportedChat {
         val lines = text.lines().filter { it.isNotBlank() }.map { parseJsonObject(it) }
         require(lines.isNotEmpty()) { "Empty chat file" }
         var note = AuthorNote()
         var scenario = ""
+        var summary = ""
         var created = System.currentTimeMillis()
         val body = if (lines.first().containsKey("user_name") || lines.first().containsKey("chat_metadata")) {
             val h = lines.first()
@@ -444,6 +458,7 @@ object CardIO {
                     role = roleName(md.int("note_role")),
                 )
                 scenario = md.str("scenario") ?: ""
+                summary = md.obj("extensions")?.obj("memory")?.str("summary") ?: ""
             }
             parseDate(h["create_date"])?.let { created = it }
             lines.drop(1)
@@ -470,7 +485,7 @@ object CardIO {
                 model = extra?.str("model") ?: "",
             )
         }
-        return ImportedChat(note, scenario, messages, created)
+        return ImportedChat(note, scenario, summary, messages, created)
     }
 
     private fun parseDate(el: JsonElement?): Long? {

@@ -80,6 +80,15 @@ data class AuthorNote(
 )
 
 @Serializable
+data class ChatSummary(
+    val content: String = "",
+    /** Number of visible messages already folded into [content]. */
+    val summarizedUpTo: Int = 0,
+    val frozen: Boolean = false,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
 data class ChatMeta(
     val id: String = newId(),
     val title: String = "",
@@ -90,6 +99,7 @@ data class ChatMeta(
     val messageCount: Int = 0,
     val lastMessage: String = "",
     val authorNote: AuthorNote = AuthorNote(),
+    val summary: ChatSummary = ChatSummary(),
     /** Persona locked to this chat (ST "lock persona to chat"). */
     val personaId: String? = null,
     /** Per-chat scenario override (ST chat_metadata.scenario). */
@@ -374,6 +384,127 @@ data class AppearanceSettings(
     val showReasoning: Boolean = true,
 )
 
+/* ----------------------------------------------------------------------------------------------
+ * Extensions (Context Summarization, Regex Scripts, Quick Replies, Custom Modules)
+ * -------------------------------------------------------------------------------------------- */
+
+enum class SummaryStyle(val label: String, val subtitle: String) {
+    SMART_RP(
+        "Smart Roleplay",
+        "Tracks story events, relationships, promises, inventory & current scene",
+    ),
+    NARRATIVE(
+        "Concise Narrative",
+        "Classic SillyTavern chronological prose summary",
+    ),
+    BULLETS(
+        "Bullet Chronicles",
+        "Crisp bullet points of key plot beats",
+    ),
+}
+
+@Serializable
+data class SummarySettings(
+    val enabled: Boolean = true,
+    val autoSummarize: Boolean = true,
+    /** Trigger auto-summary every N new messages. */
+    val everyNMessages: Int = 10,
+    /** Keep the latest N messages unsummarized so the active scene stays raw & fresh. */
+    val keepRecentMessages: Int = 4,
+    /** Also trigger early if chat tokens exceed this % of context size. */
+    val contextThresholdPercent: Int = 75,
+    val style: SummaryStyle = SummaryStyle.SMART_RP,
+    val maxWords: Int = 250,
+    /** Optional separate API connection ID for summarization (null = use active chat connection). */
+    val connectionId: String? = null,
+    /** 0 = After Main Prompt, 1 = In-chat @ depth, 2 = Before Main Prompt */
+    val position: Int = 0,
+    val depth: Int = 4,
+    val role: String = "system",
+    val template: String = "[Story Memory & Summary]\n{{summary}}",
+    /** Custom override prompt (blank = use built-in smart prompt for [style]). */
+    val customPrompt: String = "",
+    /** Allow World Info / Lorebooks to scan the summary text for keywords. */
+    val scanForWorldInfo: Boolean = true,
+)
+
+@Serializable
+data class RegexScript(
+    val id: String = newId(),
+    val name: String = "",
+    val pattern: String = "",
+    val replacement: String = "",
+    val ignoreCase: Boolean = true,
+    val applyToAi: Boolean = true,
+    val applyToUser: Boolean = false,
+    val enabled: Boolean = true,
+)
+
+@Serializable
+data class QuickReply(
+    val id: String = newId(),
+    val label: String = "",
+    val message: String = "",
+    /** If true, sends immediately; if false, inserts into composer. */
+    val autoSend: Boolean = true,
+    val enabled: Boolean = true,
+)
+
+@Serializable
+data class PromptExtension(
+    val id: String = newId(),
+    val name: String = "",
+    val description: String = "",
+    val prompt: String = "",
+    /** 0 = After Main Prompt, 1 = In-chat @ depth, 2 = Post-history */
+    val position: Int = 1,
+    val depth: Int = 2,
+    val role: String = "system",
+    val enabled: Boolean = false,
+    val builtin: Boolean = false,
+)
+
+fun defaultPromptExtensions(): List<PromptExtension> = listOf(
+    PromptExtension(
+        id = "builtin_rp_immersion",
+        name = "RP Immersion & Pacing Guard",
+        description = "Prevents the AI from speaking for {{user}} and encourages grounded sensory detail.",
+        prompt = "[Stay strictly in character as {{char}}. Never write dialogue, decisions, or actions for {{user}}. Ground scenes in sensory detail and natural pacing.]",
+        position = 1,
+        depth = 1,
+        role = "system",
+        enabled = false,
+        builtin = true,
+    ),
+    PromptExtension(
+        id = "builtin_scene_tracker",
+        name = "Scene Status Tracker",
+        description = "Appends a compact Location / Time / Mood header to each reply for consistency.",
+        prompt = "[At the very end of your reply, include a compact one-line status block in italics: *(Location: ... | Time: ... | Mood: ...)*]",
+        position = 1,
+        depth = 0,
+        role = "system",
+        enabled = false,
+        builtin = true,
+    ),
+)
+
+fun defaultQuickReplies(): List<QuickReply> = listOf(
+    QuickReply(id = "qr_detail", label = "More Detail", message = "[Continue with vivid sensory detail and character thoughts.]", autoSend = true, enabled = true),
+    QuickReply(id = "qr_ooc_plot", label = "Plot Twist", message = "[OOC: Introduce an unexpected twist or complication to the current scene.]", autoSend = true, enabled = true),
+    QuickReply(id = "qr_pause", label = "OOC Note", message = "[OOC: ]", autoSend = false, enabled = true),
+)
+
+@Serializable
+data class ExtensionSettings(
+    val summary: SummarySettings = SummarySettings(),
+    val quickRepliesEnabled: Boolean = false,
+    val quickReplies: List<QuickReply> = defaultQuickReplies(),
+    val regexEnabled: Boolean = false,
+    val regexScripts: List<RegexScript> = emptyList(),
+    val promptExtensions: List<PromptExtension> = defaultPromptExtensions(),
+)
+
 @Serializable
 data class CustomCatalogServer(
     val id: String = newId(),
@@ -388,6 +519,7 @@ data class AppSettings(
     val defaultPersonaId: String? = null,
     val appearance: AppearanceSettings = AppearanceSettings(),
     val worldInfo: WorldInfoSettings = WorldInfoSettings(),
+    val extensions: ExtensionSettings = ExtensionSettings(),
     val customCatalogServers: List<CustomCatalogServer> = emptyList(),
     val autoTitleChats: Boolean = true,
     val onboarded: Boolean = false,
