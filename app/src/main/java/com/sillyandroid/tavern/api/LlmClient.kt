@@ -85,6 +85,7 @@ fun inferModelContextLength(modelId: String): Int? {
         "grok-3" in m || "grok-2" in m -> 131_072
         "qwen3" in m || "qwen-3" in m || "qwen2.5" in m || "qwen-2.5" in m || "qwq" in m -> 131_072
         "llama-3.1" in m || "llama-3.2" in m || "llama-3.3" in m || "llama3.1" in m || "llama3.2" in m || "llama3.3" in m -> 131_072
+        "deepseek-v4" in m -> 1_048_576
         "deepseek" in m -> 128_000
         "gpt-4o" in m || "gpt-4-turbo" in m -> 128_000
         "mistral-large" in m || "mistral-medium" in m || "mistral-small" in m || "nemo" in m -> 128_000
@@ -146,7 +147,10 @@ class LlmClient {
     suspend fun listModels(p: ConnectionProfile): List<String> = listModelsWithInfo(p).map { it.id }
 
     suspend fun listModelsWithInfo(p: ConnectionProfile): List<ModelInfo> = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url("${base(p)}/models").auth(p).get().build()
+        val baseUrl = base(p)
+        val isNanoGpt = p.provider == Provider.NANOGPT || baseUrl.contains("nano-gpt.com", ignoreCase = true)
+        val modelsUrl = if (isNanoGpt) "$baseUrl/models?detailed=true" else "$baseUrl/models"
+        val req = Request.Builder().url(modelsUrl).auth(p).get().build()
         http.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException(errorMessage(resp.code, body))
@@ -221,9 +225,21 @@ class LlmClient {
             topProvider?.intField("max_completion_tokens"),
         ).firstOrNull { it != null && it >= 64 }
 
-        val supported = (o["supported_parameters"] as? JsonArray)
+        val samplingParams = o["sampling_parameters"] as? JsonObject
+        val topLevelSupported = (o["supported_parameters"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.lowercase() }
             .orEmpty()
+        val nestedSupported = (samplingParams?.get("supported_parameters") as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.lowercase() }
+            .orEmpty()
+        // If NanoGPT declares per-provider sampling_parameters, union them so models routed to providers supporting top_p/top_k still work when overridden
+        val providerSupported = (samplingParams?.get("providers") as? JsonArray)
+            ?.flatMap { prov ->
+                ((prov as? JsonObject)?.get("supported_parameters") as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.lowercase() }
+                    .orEmpty()
+            }.orEmpty()
+        val supported = (topLevelSupported + nestedSupported + providerSupported).distinct()
 
         return ModelInfo(
             id = id,

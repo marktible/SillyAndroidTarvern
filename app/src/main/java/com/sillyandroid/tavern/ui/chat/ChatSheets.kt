@@ -81,6 +81,7 @@ import com.sillyandroid.tavern.ui.components.ConfirmDialog
 import com.sillyandroid.tavern.ui.components.ContextSizeControl
 import com.sillyandroid.tavern.ui.components.LabeledField
 import com.sillyandroid.tavern.ui.components.OptionalSliderRow
+import com.sillyandroid.tavern.ui.components.ResponseTokensControl
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SliderRow
@@ -581,7 +582,11 @@ fun QuickSamplersSheet(
                 format = { "%.2f".format(it) },
                 onChange = { v, over -> updateSettings { it.copy(temperature = v, overrideTemperature = over) } },
             )
-            SliderRow("Response Length (tokens)", gs.maxTokens.toFloat(), 64f..16384f, format = { it.toInt().toString() }, onChange = { v -> updateSettings { it.copy(maxTokens = v.toInt()) } })
+            ResponseTokensControl(
+                tokens = gs.maxTokens,
+                modelMaxOutput = activeConn?.modelMaxOutputTokens ?: 0,
+                onChange = { v -> updateSettings { it.copy(maxTokens = v) } },
+            )
             ContextSizeControl(
                 autoContext = gs.autoContextSize,
                 manualTokens = gs.contextSize,

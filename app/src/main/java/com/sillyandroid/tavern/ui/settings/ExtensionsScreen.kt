@@ -121,6 +121,7 @@ fun ExtensionsScreen(onBack: () -> Unit) {
     var editingPromptExt by remember { mutableStateOf<PromptExtension?>(null) }
     var isNewPromptExt by remember { mutableStateOf(false) }
     var editingCompactCap by remember { mutableStateOf(false) }
+    var editingMemoryLength by remember { mutableStateOf(false) }
 
     fun updateExt(transform: (ExtensionSettings) -> ExtensionSettings) {
         scope.launch { Services.repo.updateSettings { it.copy(extensions = transform(it.extensions)) } }
@@ -300,13 +301,55 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                     )
                 }
 
-                SliderRow(
-                    title = "Target memory length",
-                    value = sum.maxWords.toFloat(),
-                    range = 80f..600f,
-                    format = { "~${it.toInt()}w (~${(it * 1.35f).toInt()}t)" },
-                    help = "How detailed the Story Memory summary should be",
-                    onChange = { v -> updateSummary { it.copy(maxWords = v.toInt()) } },
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "TARGET MEMORY LENGTH",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (sum.maxWords <= 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.clickable { editingMemoryLength = true },
+                    ) {
+                        Text(
+                            if (sum.maxWords <= 0) "Auto" else "~${sum.maxWords}w (~${(sum.maxWords * 1.35f).toInt()}t)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (sum.maxWords <= 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        0 to "Auto",
+                        200 to "200w",
+                        400 to "400w",
+                        800 to "800w",
+                        1500 to "1500w",
+                        3000 to "3000w",
+                    ).forEach { (words, label) ->
+                        FilterChip(
+                            selected = sum.maxWords == words,
+                            onClick = { updateSummary { it.copy(maxWords = words) } },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Text(
+                    if (sum.maxWords <= 0) {
+                        val maxAuto = ContextSummarizer.resolvedTargetWords(sum, compactedMessageCount = 300, contextSize = resolvedCtx)
+                        "Scales automatically with story length (~200w for short chats up to ~${maxAuto}w for long campaigns)."
+                    } else {
+                        "Target ~${sum.maxWords} words (~${(sum.maxWords * 1.35f).toInt()} tokens) • Tap badge for custom length (80–4,000w)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
 
                 if (connections.size > 1) {
@@ -518,6 +561,22 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                     updateSummary { it.copy(maxContextTokensBeforeCompact = if (v <= 0) 0 else v.coerceIn(2_048, 2_097_152)) }
                 }
                 editingCompactCap = false
+            },
+        )
+    }
+
+    if (editingMemoryLength) {
+        TextInputDialog(
+            title = "Target Memory Length in words (0 = Auto)",
+            initial = sum.maxWords.toString(),
+            keyboardType = KeyboardType.Number,
+            onDismiss = { editingMemoryLength = false },
+            onConfirm = { txt ->
+                val v = txt.replace(",", "").trim().toIntOrNull()
+                if (v != null) {
+                    updateSummary { it.copy(maxWords = if (v <= 0) 0 else v.coerceIn(80, 4000)) }
+                }
+                editingMemoryLength = false
             },
         )
     }

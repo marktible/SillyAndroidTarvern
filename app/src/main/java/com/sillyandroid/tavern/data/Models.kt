@@ -434,7 +434,8 @@ data class SummarySettings(
     /** Keep the latest N messages raw & unsummarized so the active scene stays fresh. */
     val keepRecentMessages: Int = 8,
     val style: SummaryStyle = SummaryStyle.SMART_RP,
-    val maxWords: Int = 250,
+    /** Target Story Memory length in words (0 = Auto, scales dynamically with chat length & model context; manual 80..4000). */
+    val maxWords: Int = 0,
     /** Optional separate API connection ID for summarization (null = use active chat connection). */
     val connectionId: String? = null,
     /** 0 = After Main Prompt, 1 = In-chat @ depth, 2 = Before Main Prompt */

@@ -362,15 +362,21 @@ class EngineTests {
               "data": [
                 {"id": "google/gemini-2.5-pro", "context_length": 1048576, "supported_parameters": ["temperature", "top_p", "top_k"]},
                 {"id": "anthropic/claude-sonnet-4-5", "context_length": 200000, "top_provider": {"max_completion_tokens": 8192}},
+                {"id": "deepseek/deepseek-v4.1-flash-uncensored", "context_length": 1048576, "max_output_tokens": 65536, "sampling_parameters": {"supported_parameters": ["temperature", "max_tokens"], "providers": [{"supported_parameters": ["top_p", "top_k"]}]}},
                 {"id": "custom-1m", "inputTokenLimit": 2000000}
               ]
             }
         """.trimIndent()
         val parsed = client.parseModelsResponse(json)
-        assertEquals(3, parsed.size)
+        assertEquals(4, parsed.size)
         val gemini = parsed.first { it.id == "google/gemini-2.5-pro" }
         assertEquals(1_048_576, gemini.contextLength)
         assertTrue("top_k" in gemini.supportedParameters)
+        val nanoDeepseek = parsed.first { it.id == "deepseek/deepseek-v4.1-flash-uncensored" }
+        assertEquals(1_048_576, nanoDeepseek.contextLength)
+        assertEquals(65_536, nanoDeepseek.maxOutputTokens)
+        assertTrue("temperature" in nanoDeepseek.supportedParameters)
+        assertTrue("top_k" in nanoDeepseek.supportedParameters)
         val custom = parsed.first { it.id == "custom-1m" }
         assertEquals(2_000_000, custom.contextLength)
 
@@ -419,5 +425,28 @@ class EngineTests {
         val claudeTopP = client.claudeBody(claudeConn, GenerationSettings(topP = 0.9f, overrideTopP = true), msgs, "", stream = false)
         assertFalse(claudeTopP.containsKey("temperature"))
         assertTrue(claudeTopP.containsKey("top_p"))
+    }
+
+    @Test
+    fun autoMemoryLengthScalesWithStoryAndGivesThinkingHeadroom() {
+        val autoCfg = SummarySettings(maxWords = 0)
+        // Short chat on 128K model stays concise
+        val shortWords = ContextSummarizer.resolvedTargetWords(autoCfg, compactedMessageCount = 10, contextSize = 131_072)
+        // Deep campaign on 128K model scales up generously
+        val longWords = ContextSummarizer.resolvedTargetWords(autoCfg, compactedMessageCount = 200, contextSize = 131_072)
+        assertTrue("Short chat stays compact ($shortWords)", shortWords in 200..320)
+        assertTrue("Long campaign grows significantly ($longWords)", longWords >= 1500)
+
+        // Small 8K local model stays bounded so memory doesn't eat the whole context
+        val smallCtxWords = ContextSummarizer.resolvedTargetWords(autoCfg, compactedMessageCount = 200, contextSize = 8_192)
+        assertTrue("8K context caps auto memory ($smallCtxWords)", smallCtxWords <= 800)
+
+        // Manual setting supports up to 4000 words
+        assertEquals(3000, ContextSummarizer.resolvedTargetWords(SummarySettings(maxWords = 3000), 10, 131_072))
+
+        // Thinking/reasoning models get extra output token headroom
+        val stdTokens = ContextSummarizer.summarizerOutputTokens(1500, isReasoningModel = false)
+        val thinkTokens = ContextSummarizer.summarizerOutputTokens(1500, isReasoningModel = true)
+        assertTrue("Reasoning headroom added ($thinkTokens > $stdTokens)", thinkTokens >= stdTokens + 2048)
     }
 }

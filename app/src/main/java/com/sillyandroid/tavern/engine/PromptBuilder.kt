@@ -112,7 +112,8 @@ object PromptBuilder {
         val baseScanTexts = activeVisible.asReversed().map { if (input.wiSettings.includeNames) "${it.name}: ${it.text}" else it.text }
         val scanTexts = if (summaryText.isNotBlank() && sumCfg.scanForWorldInfo) baseScanTexts + summaryText else baseScanTexts
         val ctxSize = input.effectiveContextSize.coerceAtLeast(2048)
-        val budgetTotal = (ctxSize - s.maxTokens).coerceAtLeast(512)
+        val reservedOut = s.maxTokens.coerceAtMost(ctxSize / 2)
+        val budgetTotal = (ctxSize - reservedOut).coerceAtLeast(512)
         val allEntries = input.lorebooks.flatMap { it.entries }
         val wi = WorldInfo.scan(allEntries, scanTexts, input.wiSettings, budgetTotal * input.wiSettings.budgetPercent / 100, m)
 

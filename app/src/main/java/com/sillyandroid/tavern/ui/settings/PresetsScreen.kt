@@ -88,6 +88,7 @@ import com.sillyandroid.tavern.ui.components.ConfirmDialog
 import com.sillyandroid.tavern.ui.components.ContextSizeControl
 import com.sillyandroid.tavern.ui.components.LabeledField
 import com.sillyandroid.tavern.ui.components.OptionalSliderRow
+import com.sillyandroid.tavern.ui.components.ResponseTokensControl
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SimpleTopBar
@@ -258,7 +259,11 @@ fun PresetsScreen(
                     help = if (gs.overrideTemperature) "Higher = more creative & varied" else "Not sent — using model's default",
                     onChange = { v, over -> updateGs { it.copy(temperature = v, overrideTemperature = over) } },
                 )
-                SliderRow("Max Response Tokens", gs.maxTokens.toFloat(), 64f..16384f, format = { it.toInt().toString() }, onChange = { v -> updateGs { it.copy(maxTokens = v.toInt()) } })
+                ResponseTokensControl(
+                    tokens = gs.maxTokens,
+                    modelMaxOutput = activeConn?.modelMaxOutputTokens ?: 0,
+                    onChange = { v -> updateGs { it.copy(maxTokens = v) } },
+                )
                 ContextSizeControl(
                     autoContext = gs.autoContextSize,
                     manualTokens = gs.contextSize,

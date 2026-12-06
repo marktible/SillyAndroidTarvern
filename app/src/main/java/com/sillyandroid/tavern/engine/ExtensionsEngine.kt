@@ -17,6 +17,27 @@ import com.sillyandroid.tavern.data.SummaryStyle
  */
 object ContextSummarizer {
 
+    /** Resolves target Story Memory length in words (0 = Auto, scaling with story length & context size). */
+    fun resolvedTargetWords(settings: SummarySettings, compactedMessageCount: Int, contextSize: Int): Int {
+        if (settings.maxWords > 0) return settings.maxWords.coerceIn(80, 4000)
+        val ctxWordCap = ((contextSize.toDouble() * 0.12) / 1.35).toInt().coerceIn(220, 1800)
+        val scaled = 180 + compactedMessageCount.coerceAtLeast(0) * 8
+        return scaled.coerceIn(180, ctxWordCap)
+    }
+
+    /** Computes summarizer max_tokens with extra headroom for reasoning/thinking models so summaries never truncate. */
+    fun summarizerOutputTokens(targetWords: Int, isReasoningModel: Boolean): Int {
+        val base = (targetWords * 2.2).toInt().coerceIn(384, 8192)
+        return if (isReasoningModel) (base + 2048).coerceAtMost(12_288) else base
+    }
+
+    private fun looksLikeReasoningModel(modelId: String, requestReasoning: Boolean): Boolean {
+        if (requestReasoning) return true
+        val m = modelId.lowercase()
+        return "r1" in m || "qwq" in m || "thinking" in m || "reasoner" in m ||
+            "gemini-2.5" in m || "gpt-5" in m || Regex("(^|/)o[134](-|$)").containsMatchIn(m)
+    }
+
     /** Effective token count at which auto-compact triggers (minimum of % of context and optional hard cap). */
     fun effectiveCompactThreshold(settings: SummarySettings, contextSize: Int): Int {
         val pct = if (settings.contextThresholdPercent > 0) {
@@ -100,6 +121,7 @@ object ContextSummarizer {
         // Scale transcript budget to the summarizer model's context window (up to 128K input tokens per pass)
         val summarizerCtx = effectiveContextSize(GenerationSettings(autoContextSize = true, contextSize = 32_768), conn)
         val transcriptBudget = ((summarizerCtx.toLong() * 60L) / 100L).coerceIn(8_000L, 128_000L).toInt()
+        val targetWords = resolvedTargetWords(settings, targetUpTo, summarizerCtx)
         val transcript = buildTranscript(slice, maxTokens = transcriptBudget)
         val systemPrompt = buildSystemPrompt(settings, charName, userName)
         val userPrompt = buildString {
@@ -111,13 +133,14 @@ object ContextSummarizer {
                 append("ROLEPLAY TRANSCRIPT TO SUMMARIZE:\n")
             }
             append(transcript)
-            append("\n\nProduce the updated memory now. Stay under ~${settings.maxWords} words.")
+            append("\n\nProduce the updated memory now. Stay under ~$targetWords words.")
         }
 
+        val reasoningHeadroom = looksLikeReasoningModel(conn.model, conn.requestReasoning)
         val genSettings = GenerationSettings(
             temperature = 0.35f,
             overrideTemperature = true,
-            maxTokens = (settings.maxWords * 2).coerceIn(256, 2048),
+            maxTokens = summarizerOutputTokens(targetWords, reasoningHeadroom),
             contextSize = summarizerCtx,
             stream = false,
         )

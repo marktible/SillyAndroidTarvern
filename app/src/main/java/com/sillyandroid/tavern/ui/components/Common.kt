@@ -449,6 +449,85 @@ fun ContextSizeControl(
     }
 }
 
+private val ResponseTokenPresets = listOf(
+    400 to "400",
+    1_024 to "1K",
+    2_048 to "2K",
+    4_096 to "4K",
+    8_192 to "8K",
+    16_384 to "16K",
+    32_768 to "32K",
+    65_536 to "64K",
+    131_072 to "128K",
+)
+
+/** Clean max response length picker supporting presets up to 128K tokens + exact numeric input. */
+@Composable
+fun ResponseTokensControl(
+    tokens: Int,
+    modelMaxOutput: Int = 0,
+    onChange: (Int) -> Unit,
+) {
+    var editing by remember { mutableStateOf(false) }
+    Column(Modifier.padding(vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Max Response Tokens", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    if (modelMaxOutput > 0) "Up to 128K • Model max: ${"%,d".format(modelMaxOutput)}"
+                    else "Up to 128K tokens (tap badge for exact value)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.clickable { editing = true },
+            ) {
+                Text(
+                    if (tokens >= 1000) formatContextTokens(tokens) else tokens.toString(),
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(ResponseTokenPresets) { (value, label) ->
+                FilterChip(
+                    selected = tokens == value,
+                    onClick = { onChange(value) },
+                    label = { Text(label) },
+                )
+            }
+        }
+    }
+    if (editing) {
+        TextInputDialog(
+            title = "Max Response Tokens (64 – 131,072)",
+            initial = tokens.toString(),
+            keyboardType = KeyboardType.Number,
+            onDismiss = { editing = false },
+            onConfirm = { txt ->
+                txt.replace(",", "").trim().toIntOrNull()?.let { v ->
+                    onChange(v.coerceIn(64, 131_072))
+                }
+                editing = false
+            },
+        )
+    }
+}
+
 /** Multi-line text field with an optional token counter (like SillyTavern's editor). */
 @Composable
 fun LabeledField(
