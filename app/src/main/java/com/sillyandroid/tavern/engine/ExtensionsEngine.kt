@@ -16,7 +16,26 @@ import com.sillyandroid.tavern.data.SummaryStyle
  */
 object ContextSummarizer {
 
-    /** Returns true when auto-summarization should run in the background after a reply. */
+    /** Effective token count at which auto-compact triggers (minimum of % of context and optional hard cap). */
+    fun effectiveCompactThreshold(settings: SummarySettings, contextSize: Int): Int {
+        val pct = if (settings.contextThresholdPercent > 0) {
+            ((contextSize.toLong() * settings.contextThresholdPercent) / 100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else Int.MAX_VALUE
+        val cap = if (settings.maxContextTokensBeforeCompact > 0) settings.maxContextTokensBeforeCompact else Int.MAX_VALUE
+        return minOf(pct, cap)
+    }
+
+    /** Estimates currently active (uncompacted) prompt tokens for the chat history + memory. */
+    fun activeHistoryTokens(meta: ChatMeta, messages: List<Message>, settings: SummarySettings): Int {
+        val visible = messages.filter { !it.hidden && it.text.isNotBlank() }
+        val activeStart = if (settings.compactHistory && meta.summary.content.isNotBlank()) {
+            meta.summary.summarizedUpTo.coerceIn(0, visible.size)
+        } else 0
+        val memTokens = if (meta.summary.content.isNotBlank()) Tokens.estimateMessage(meta.summary.content) else 0
+        return memTokens + visible.drop(activeStart).sumOf { Tokens.estimateMessage(it.text) }
+    }
+
+    /** Returns true when auto-compact / auto-summarization should run in the background after a reply. */
     fun shouldAutoSummarize(
         meta: ChatMeta,
         messages: List<Message>,
@@ -27,11 +46,12 @@ object ContextSummarizer {
         val visible = messages.filter { !it.hidden && it.text.isNotBlank() }
         val eligibleCount = (visible.size - settings.keepRecentMessages).coerceAtLeast(0)
         val delta = eligibleCount - meta.summary.summarizedUpTo
-        if (delta <= 0) return false
+        if (delta < 2) return false
         if (settings.everyNMessages > 0 && delta >= settings.everyNMessages) return true
-        val totalTokens = visible.sumOf { Tokens.estimateMessage(it.text) }
-        val thresholdTokens = (contextSize * settings.contextThresholdPercent) / 100
-        return thresholdTokens > 0 && totalTokens >= thresholdTokens && delta >= 4
+        val thresholdTokens = effectiveCompactThreshold(settings, contextSize)
+        if (thresholdTokens == Int.MAX_VALUE || thresholdTokens <= 0) return false
+        val activeTokens = activeHistoryTokens(meta, visible, settings)
+        return activeTokens >= thresholdTokens
     }
 
     /**
@@ -58,10 +78,15 @@ object ContextSummarizer {
         val visible = messages.filter { !it.hidden && it.text.isNotBlank() }
         require(visible.isNotEmpty()) { "Not enough messages to summarize yet." }
 
-        val targetUpTo = if (fullRebuild || includeRecent) {
+        val targetUpTo = if (includeRecent) {
             visible.size
         } else {
-            (visible.size - settings.keepRecentMessages).coerceAtLeast(1)
+            val keepingRecent = (visible.size - settings.keepRecentMessages).coerceAtLeast(0)
+            if (keepingRecent > 0) keepingRecent
+            else if (fullRebuild) visible.size
+            else throw IllegalArgumentException(
+                "Need more than ${settings.keepRecentMessages} messages to compact while keeping recent turns raw."
+            )
         }
 
         val existing = if (fullRebuild) "" else meta.summary.content.trim()
@@ -88,6 +113,7 @@ object ContextSummarizer {
 
         val genSettings = GenerationSettings(
             temperature = 0.35f,
+            overrideTemperature = true,
             maxTokens = (settings.maxWords * 2).coerceIn(256, 1600),
             contextSize = 16384,
             stream = false,

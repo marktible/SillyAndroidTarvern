@@ -64,23 +64,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.effectiveContextSize
+import com.sillyandroid.tavern.api.formatContextTokens
 import com.sillyandroid.tavern.data.AuthorNote
 import com.sillyandroid.tavern.data.ChatSummary
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.engine.BuiltPrompt
 import com.sillyandroid.tavern.engine.Tokens
 import com.sillyandroid.tavern.ui.components.ConfirmDialog
+import com.sillyandroid.tavern.ui.components.ContextSizeControl
 import com.sillyandroid.tavern.ui.components.LabeledField
+import com.sillyandroid.tavern.ui.components.OptionalSliderRow
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SliderRow
 import com.sillyandroid.tavern.ui.components.SwitchRow
 import com.sillyandroid.tavern.ui.components.TextInputDialog
+import com.sillyandroid.tavern.ui.components.toast
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -462,8 +468,10 @@ fun PromptInspectorSheet(prompt: BuiltPrompt, onDismiss: () -> Unit) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) {
                 Text("Prompt Inspector", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(4.dp))
+                val ctxLabel = if (prompt.effectiveContextSize > 0) " / ${formatContextTokens(prompt.effectiveContextSize)}" else ""
+                val compactLabel = if (prompt.compactedCount > 0) " • ${prompt.compactedCount} compacted" else ""
                 Text(
-                    "~${prompt.totalTokens} tokens • ${prompt.historyIncluded}/${prompt.historyTotal} chat messages included",
+                    "~${prompt.totalTokens}$ctxLabel tokens • ${prompt.historyIncluded}/${prompt.historyTotal} msgs raw$compactLabel",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -523,8 +531,11 @@ fun QuickSamplersSheet(
     val connections by Services.repo.connections.collectAsState()
     val settings by Services.repo.settings.collectAsState()
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
+    var refreshingModelLimit by remember { mutableStateOf(false) }
 
     val activePreset = presets.firstOrNull { it.id == settings.activePresetId } ?: presets.firstOrNull() ?: return
+    val activeConn = connections.firstOrNull { it.id == settings.activeConnectionId }
     val gs = activePreset.settings
 
     fun updateSettings(transform: (com.sillyandroid.tavern.data.GenerationSettings) -> com.sillyandroid.tavern.data.GenerationSettings) {
@@ -562,9 +573,45 @@ fun QuickSamplersSheet(
             }
 
             SectionHeader("Essentials")
-            SliderRow("Temperature", gs.temperature, 0f..2f, format = { "%.2f".format(it) }, onChange = { v -> updateSettings { it.copy(temperature = v) } })
-            SliderRow("Response Length (tokens)", gs.maxTokens.toFloat(), 64f..4096f, format = { it.toInt().toString() }, onChange = { v -> updateSettings { it.copy(maxTokens = v.toInt()) } })
-            SliderRow("Context Size (tokens)", gs.contextSize.toFloat(), 2048f..131072f, format = { it.toInt().toString() }, onChange = { v -> updateSettings { it.copy(contextSize = v.toInt()) } })
+            OptionalSliderRow(
+                title = "Temperature",
+                value = gs.temperature,
+                overridden = gs.overrideTemperature,
+                range = 0f..2f,
+                format = { "%.2f".format(it) },
+                onChange = { v, over -> updateSettings { it.copy(temperature = v, overrideTemperature = over) } },
+            )
+            SliderRow("Response Length (tokens)", gs.maxTokens.toFloat(), 64f..16384f, format = { it.toInt().toString() }, onChange = { v -> updateSettings { it.copy(maxTokens = v.toInt()) } })
+            ContextSizeControl(
+                autoContext = gs.autoContextSize,
+                manualTokens = gs.contextSize,
+                resolvedTokens = effectiveContextSize(gs, activeConn),
+                modelLabel = activeConn?.model.orEmpty(),
+                canRefresh = activeConn != null && activeConn.baseUrl.isNotBlank() && activeConn.model.isNotBlank(),
+                refreshing = refreshingModelLimit,
+                onSetAuto = { updateSettings { it.copy(autoContextSize = true) } },
+                onSetManual = { tokens -> updateSettings { it.copy(autoContextSize = false, contextSize = tokens) } },
+                onRefreshModelLimit = {
+                    val conn = activeConn ?: return@ContextSizeControl
+                    refreshingModelLimit = true
+                    scope.launch {
+                        val info = Services.llm.fetchModelInfo(conn)
+                        refreshingModelLimit = false
+                        if (info?.contextLength != null) {
+                            Services.repo.saveConnection(
+                                conn.copy(
+                                    modelContextLength = info.contextLength,
+                                    modelMaxOutputTokens = info.maxOutputTokens ?: conn.modelMaxOutputTokens,
+                                    supportedParameters = info.supportedParameters.ifEmpty { conn.supportedParameters },
+                                )
+                            )
+                            ctx.toast("Detected ${formatContextTokens(info.contextLength)} context")
+                        } else {
+                            ctx.toast("Could not detect context limit for ${conn.model}")
+                        }
+                    }
+                },
+            )
 
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -591,6 +638,9 @@ fun SummarySheet(
 ) {
     var content by remember(summary.content) { mutableStateOf(summary.content) }
     var frozen by remember(summary.frozen) { mutableStateOf(summary.frozen) }
+    val settings by Services.repo.settings.collectAsState()
+    val sumCfg = settings.extensions.summary
+    val scope = rememberCoroutineScope()
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
@@ -604,10 +654,16 @@ fun SummarySheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Story Memory", style = MaterialTheme.typography.titleLarge)
+                    Text(if (sumCfg.compactHistory) "Story Memory • Auto-Compact" else "Story Memory", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        if (summary.content.isNotBlank()) "Summarized up to message ${summary.summarizedUpTo}/$totalVisibleMessages"
-                        else "No summary yet • $totalVisibleMessages messages in chat",
+                        when {
+                            summary.content.isNotBlank() && sumCfg.compactHistory ->
+                                "Compacted ${summary.summarizedUpTo}/$totalVisibleMessages msgs • ${(totalVisibleMessages - summary.summarizedUpTo).coerceAtLeast(0)} raw"
+                            summary.content.isNotBlank() ->
+                                "Summarized up to message ${summary.summarizedUpTo}/$totalVisibleMessages"
+                            else ->
+                                "No memory yet • $totalVisibleMessages messages in chat (keeps last ${sumCfg.keepRecentMessages} raw)"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -631,11 +687,18 @@ fun SummarySheet(
                     if (isSummarizing) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                         Spacer(Modifier.width(8.dp))
-                        Text("Summarizing...")
+                        Text(if (sumCfg.compactHistory) "Compacting..." else "Summarizing...")
                     } else {
                         Icon(Icons.Default.AutoAwesome, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (summary.content.isBlank()) "Summarize Now" else "Update Memory")
+                        Text(
+                            when {
+                                sumCfg.compactHistory && summary.content.isBlank() -> "Compact Older"
+                                sumCfg.compactHistory -> "Compact New Turns"
+                                summary.content.isBlank() -> "Summarize Now"
+                                else -> "Update Memory"
+                            }
+                        )
                     }
                 }
                 if (summary.content.isNotBlank()) {
@@ -664,6 +727,18 @@ fun SummarySheet(
 
             Spacer(Modifier.height(6.dp))
             SettingsCard {
+                SwitchRow(
+                    title = "Compact older messages from prompt",
+                    subtitle = "Drop compacted turns from prompts sent to the AI (keeps them visible in chat)",
+                    checked = sumCfg.compactHistory,
+                    onChange = { on ->
+                        scope.launch {
+                            Services.repo.updateSettings { st ->
+                                st.copy(extensions = st.extensions.copy(summary = st.extensions.summary.copy(compactHistory = on)))
+                            }
+                        }
+                    },
+                )
                 SwitchRow(
                     title = "Freeze memory for this chat",
                     subtitle = "Keep this exact summary without auto-updating",

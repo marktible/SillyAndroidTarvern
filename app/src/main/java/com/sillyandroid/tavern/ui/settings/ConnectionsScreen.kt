@@ -64,6 +64,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.ModelInfo
+import com.sillyandroid.tavern.api.formatContextTokens
+import com.sillyandroid.tavern.api.inferModelContextLength
 import com.sillyandroid.tavern.data.ConnectionProfile
 import com.sillyandroid.tavern.data.Provider
 import com.sillyandroid.tavern.ui.components.ConfirmDialog
@@ -131,8 +134,10 @@ fun ConnectionsScreen(onBack: () -> Unit) {
                             Spacer(Modifier.width(6.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(conn.name.ifBlank { conn.provider.label }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val ctxBadge = (conn.modelContextLength.takeIf { it > 0 } ?: inferModelContextLength(conn.model))
+                                    ?.let { " • ${formatContextTokens(it)}" } ?: ""
                                 Text(
-                                    "${conn.provider.label} • ${conn.model.ifBlank { "No model" }}",
+                                    "${conn.provider.label} • ${conn.model.ifBlank { "No model" }}$ctxBadge",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -181,13 +186,22 @@ private fun ConnectionEditorSheet(
 ) {
     var draft by remember(initial) { mutableStateOf(initial) }
     var showKey by remember { mutableStateOf(false) }
-    var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var fetchedModels by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
     var loadingModels by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    fun applyModelInfo(info: ModelInfo) {
+        draft = draft.copy(
+            model = info.id,
+            modelContextLength = info.contextLength ?: inferModelContextLength(info.id) ?: 0,
+            modelMaxOutputTokens = info.maxOutputTokens ?: 0,
+            supportedParameters = info.supportedParameters,
+        )
+    }
 
     fun fetchModels() {
         if (draft.baseUrl.isBlank()) {
@@ -197,12 +211,13 @@ private fun ConnectionEditorSheet(
         loadingModels = true
         statusMsg = null
         scope.launch {
-            runCatching { Services.llm.listModels(draft) }
+            runCatching { Services.llm.listModelsWithInfo(draft) }
                 .onSuccess { list ->
                     loadingModels = false
                     fetchedModels = list
                     if (list.isEmpty()) statusMsg = "Connected, but server returned 0 models. Type model ID manually."
                     else {
+                        list.firstOrNull { it.id.equals(draft.model, ignoreCase = true) }?.let { applyModelInfo(it) }
                         statusMsg = "Connected! Found ${list.size} models."
                         showModelPicker = true
                     }
@@ -227,7 +242,13 @@ private fun ConnectionEditorSheet(
                     if (draft.baseUrl.isBlank()) {
                         ctx.toast("Base URL is required")
                     } else {
-                        onSave(draft.copy(name = draft.name.trim().ifBlank { draft.provider.label }))
+                        val resolvedCtx = draft.modelContextLength.takeIf { it > 0 } ?: inferModelContextLength(draft.model) ?: 0
+                        onSave(
+                            draft.copy(
+                                name = draft.name.trim().ifBlank { draft.provider.label },
+                                modelContextLength = resolvedCtx,
+                            )
+                        )
                     }
                 }) {
                     Icon(Icons.Default.Check, null, Modifier.size(18.dp))
@@ -280,12 +301,31 @@ private fun ConnectionEditorSheet(
             }
 
             // Model field + fetch models button
+            val detectedCtx = draft.modelContextLength.takeIf { it > 0 } ?: inferModelContextLength(draft.model)
             LabeledField(
                 label = "Model ID",
                 value = draft.model,
-                onChange = { draft = draft.copy(model = it) },
+                onChange = { m ->
+                    val matched = fetchedModels.firstOrNull { it.id.equals(m.trim(), ignoreCase = true) }
+                    draft = if (matched != null) {
+                        draft.copy(
+                            model = m,
+                            modelContextLength = matched.contextLength ?: inferModelContextLength(m) ?: 0,
+                            modelMaxOutputTokens = matched.maxOutputTokens ?: 0,
+                            supportedParameters = matched.supportedParameters,
+                        )
+                    } else {
+                        draft.copy(
+                            model = m,
+                            modelContextLength = inferModelContextLength(m) ?: 0,
+                            modelMaxOutputTokens = 0,
+                            supportedParameters = emptyList(),
+                        )
+                    }
+                },
                 singleLine = true,
                 placeholder = draft.provider.defaultModel.ifBlank { "e.g. deepseek/deepseek-chat" },
+                help = detectedCtx?.let { "Detected context limit: ${"%,d".format(it)} tokens (${formatContextTokens(it)})" },
             )
 
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -358,7 +398,7 @@ private fun ConnectionEditorSheet(
         var search by remember { mutableStateOf("") }
         val filtered = remember(fetchedModels, search) {
             val q = search.trim().lowercase()
-            if (q.isEmpty()) fetchedModels else fetchedModels.filter { it.lowercase().contains(q) }
+            if (q.isEmpty()) fetchedModels else fetchedModels.filter { it.id.lowercase().contains(q) }
         }
         AlertDialog(
             onDismissRequest = { showModelPicker = false },
@@ -375,19 +415,33 @@ private fun ConnectionEditorSheet(
                     )
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                        items(filtered) { m ->
+                        items(filtered, key = { it.id }) { m ->
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        draft = draft.copy(model = m)
+                                        applyModelInfo(m)
                                         showModelPicker = false
                                     }
                                     .padding(vertical = 10.dp, horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(m, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                if (m == draft.model) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                Text(m.id, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                m.contextLength?.let { ctxLen ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    ) {
+                                        Text(
+                                            formatContextTokens(ctxLen),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                if (m.id == draft.model) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             }
                         }
                     }

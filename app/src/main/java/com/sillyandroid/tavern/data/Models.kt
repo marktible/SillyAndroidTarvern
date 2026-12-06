@@ -199,6 +199,12 @@ data class ConnectionProfile(
     /** Ask the API to return reasoning (OpenRouter include_reasoning / Claude thinking). */
     val requestReasoning: Boolean = false,
     val reasoningEffort: String = "auto",
+    /** Fetched or detected context limit (in tokens) for [model]; 0 = unknown. */
+    val modelContextLength: Int = 0,
+    /** Fetched max completion/output tokens for [model]; 0 = unknown. */
+    val modelMaxOutputTokens: Int = 0,
+    /** Optional list of sampler names supported by [model] when reported by the API. */
+    val supportedParameters: List<String> = emptyList(),
 )
 
 /* ----------------------------------------------------------------------------------------------
@@ -263,8 +269,18 @@ data class GenerationSettings(
     val frequencyPenalty: Float = 0f,
     val presencePenalty: Float = 0f,
     val repetitionPenalty: Float = 1f,
+    /** When false, omit temperature from the request so the model/provider uses its own default. */
+    val overrideTemperature: Boolean = false,
+    /** When false, omit top_p from the request so the model/provider uses its own default. */
+    val overrideTopP: Boolean = false,
+    /** When false, omit top_k from the request so the model/provider uses its own default. */
+    val overrideTopK: Boolean = false,
+    /** When false, omit min_p from the request so the model/provider uses its own default. */
+    val overrideMinP: Boolean = false,
     val maxTokens: Int = 400,
     val contextSize: Int = 16384,
+    /** When true, automatically use the active model's fetched/known context limit (up to 2M+). */
+    val autoContextSize: Boolean = true,
     val stream: Boolean = true,
     val seed: Int = -1,
     val stopStrings: List<String> = emptyList(),
@@ -407,12 +423,16 @@ enum class SummaryStyle(val label: String, val subtitle: String) {
 data class SummarySettings(
     val enabled: Boolean = true,
     val autoSummarize: Boolean = true,
-    /** Trigger auto-summary every N new messages. */
-    val everyNMessages: Int = 10,
-    /** Keep the latest N messages unsummarized so the active scene stays raw & fresh. */
-    val keepRecentMessages: Int = 4,
-    /** Also trigger early if chat tokens exceed this % of context size. */
-    val contextThresholdPercent: Int = 75,
+    /** Auto-Compact: omit already-summarized older messages from LLM prompts (messages stay visible in chat). */
+    val compactHistory: Boolean = true,
+    /** Trigger auto-compact when active prompt reaches this % of effective context size (0 = disabled). */
+    val contextThresholdPercent: Int = 70,
+    /** Optional token cap to trigger compaction early on huge-context models (0 = use % of context only). */
+    val maxContextTokensBeforeCompact: Int = 16000,
+    /** Optional message-count trigger (0 = trigger by context length only). */
+    val everyNMessages: Int = 0,
+    /** Keep the latest N messages raw & unsummarized so the active scene stays fresh. */
+    val keepRecentMessages: Int = 8,
     val style: SummaryStyle = SummaryStyle.SMART_RP,
     val maxWords: Int = 250,
     /** Optional separate API connection ID for summarization (null = use active chat connection). */

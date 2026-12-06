@@ -79,8 +79,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.ModelInfo
+import com.sillyandroid.tavern.api.formatContextTokens
+import com.sillyandroid.tavern.api.inferModelContextLength
 import com.sillyandroid.tavern.data.ConnectionProfile
 import com.sillyandroid.tavern.data.Persona
 import com.sillyandroid.tavern.data.Provider
@@ -131,7 +135,7 @@ fun SetupGuideScreen(
     var model by remember { mutableStateOf(provider.defaultModel) }
     var showKey by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
-    var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var fetchedModels by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
     var showModelDialog by remember { mutableStateOf(false) }
     var connStatus by remember { mutableStateOf<String?>(null) }
     var savedConnection by remember { mutableStateOf(connections.isNotEmpty()) }
@@ -160,13 +164,18 @@ fun SetupGuideScreen(
             connStatus = "Enter a server URL first."
             return
         }
+        val trimmedModel = model.trim()
+        val matched = fetchedModels.firstOrNull { it.id.equals(trimmedModel, ignoreCase = true) }
         val profile = ConnectionProfile(
             name = provider.label,
             provider = provider,
             baseUrl = baseUrl.trim(),
             apiKey = apiKey.trim(),
-            model = model.trim(),
+            model = trimmedModel,
             extendedSamplers = provider.extendedSamplers,
+            modelContextLength = matched?.contextLength ?: inferModelContextLength(trimmedModel) ?: 0,
+            modelMaxOutputTokens = matched?.maxOutputTokens ?: 0,
+            supportedParameters = matched?.supportedParameters.orEmpty(),
         )
         scope.launch {
             Services.repo.saveConnection(profile)
@@ -191,7 +200,7 @@ fun SetupGuideScreen(
         testing = true
         connStatus = null
         scope.launch {
-            runCatching { Services.llm.listModels(probe) }
+            runCatching { Services.llm.listModelsWithInfo(probe) }
                 .onSuccess { list ->
                     testing = false
                     fetchedModels = list
@@ -199,7 +208,7 @@ fun SetupGuideScreen(
                         connStatus = "Connected! Type your model ID below."
                     } else {
                         connStatus = "Connected! Found ${list.size} models."
-                        if (model.isBlank()) model = list.first()
+                        if (model.isBlank()) model = list.first().id
                         showModelDialog = true
                     }
                 }
@@ -348,7 +357,7 @@ fun SetupGuideScreen(
         var search by remember { mutableStateOf("") }
         val filtered = remember(fetchedModels, search) {
             val q = search.trim().lowercase()
-            if (q.isEmpty()) fetchedModels else fetchedModels.filter { it.lowercase().contains(q) }
+            if (q.isEmpty()) fetchedModels else fetchedModels.filter { it.id.lowercase().contains(q) }
         }
         AlertDialog(
             onDismissRequest = { showModelDialog = false },
@@ -365,19 +374,33 @@ fun SetupGuideScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                        items(filtered) { m ->
+                        items(filtered, key = { it.id }) { m ->
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        model = m
+                                        model = m.id
                                         showModelDialog = false
                                     }
                                     .padding(vertical = 10.dp, horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(m, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                if (m == model) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                Text(m.id, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                m.contextLength?.let { ctxLen ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    ) {
+                                        Text(
+                                            formatContextTokens(ctxLen),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                if (m.id == model) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             }
                         }
                     }

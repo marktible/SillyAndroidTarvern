@@ -3,6 +3,7 @@ package com.sillyandroid.tavern.ui.chat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.effectiveContextSize
 import com.sillyandroid.tavern.api.splitThinking
 import com.sillyandroid.tavern.data.ActivationStrategy
 import com.sillyandroid.tavern.data.ApiType
@@ -172,13 +173,13 @@ class ChatViewModel : ViewModel() {
                 addNarratorMessage("Rolled $expr: **$res**", hidden = false)
                 return true
             }
-            "/summarize", "/memory" -> {
+            "/compact", "/summarize", "/memory" -> {
                 summarizeNow(fullRebuild = arg.equals("full", ignoreCase = true))
                 return true
             }
             "/help" -> {
                 _state.update {
-                    it.copy(statusHint = "Commands: /sys <text>, /comment <hidden>, /note <text>, /summarize, /continue, /impersonate, /regen, /roll 1d20")
+                    it.copy(statusHint = "Commands: /sys <text>, /comment <hidden>, /note <text>, /compact, /summarize, /continue, /impersonate, /regen, /roll 1d20")
                 }
                 return true
             }
@@ -392,6 +393,7 @@ class ChatViewModel : ViewModel() {
         }
 
         val supportsPrefill = conn.provider.type == ApiType.CLAUDE || conn.extendedSamplers
+        val resolvedCtx = effectiveContextSize(preset, conn)
         val built = PromptBuilder.build(
             PromptInput(
                 type = type,
@@ -407,9 +409,28 @@ class ChatViewModel : ViewModel() {
                 lorebooks = lorebooks,
                 model = conn.model,
                 supportsPrefill = supportsPrefill,
+                effectiveContextSize = resolvedCtx,
                 extraUserTurn = extraUserTurn,
             )
         )
+        // Lazily fetch model context limit once in background if not yet cached
+        if (conn.modelContextLength <= 0 && conn.model.isNotBlank() && conn.baseUrl.isNotBlank()) {
+            viewModelScope.launch {
+                val info = Services.llm.fetchModelInfo(conn)
+                if (info != null && (info.contextLength != null || info.supportedParameters.isNotEmpty())) {
+                    val latest = repo.connection(conn.id) ?: return@launch
+                    if (latest.model == conn.model && latest.modelContextLength <= 0) {
+                        repo.saveConnection(
+                            latest.copy(
+                                modelContextLength = info.contextLength ?: latest.modelContextLength,
+                                modelMaxOutputTokens = info.maxOutputTokens ?: latest.modelMaxOutputTokens,
+                                supportedParameters = info.supportedParameters.ifEmpty { latest.supportedParameters },
+                            )
+                        )
+                    }
+                }
+            }
+        }
 
         _state.update {
             it.copy(
@@ -526,8 +547,12 @@ class ChatViewModel : ViewModel() {
         val st = _state.value
         val meta = st.meta ?: return
         val updated = st.messages.filterNot { it.id == messageId }
-        _state.update { it.copy(messages = updated) }
-        persist(meta, updated, touch = false)
+        val visibleCount = updated.count { !it.hidden && it.text.isNotBlank() }
+        val fixedMeta = if (meta.summary.summarizedUpTo > visibleCount) {
+            meta.copy(summary = meta.summary.copy(summarizedUpTo = visibleCount))
+        } else meta
+        _state.update { it.copy(meta = fixedMeta, messages = updated) }
+        persist(fixedMeta, updated, touch = false)
     }
 
     fun deleteFromHere(messageId: String) {
@@ -536,8 +561,12 @@ class ChatViewModel : ViewModel() {
         val idx = st.messages.indexOfFirst { it.id == messageId }
         if (idx < 0) return
         val updated = st.messages.take(idx)
-        _state.update { it.copy(messages = updated) }
-        persist(meta, updated, touch = false)
+        val visibleCount = updated.count { !it.hidden && it.text.isNotBlank() }
+        val fixedMeta = if (meta.summary.summarizedUpTo > visibleCount) {
+            meta.copy(summary = meta.summary.copy(summarizedUpTo = visibleCount))
+        } else meta
+        _state.update { it.copy(meta = fixedMeta, messages = updated) }
+        persist(fixedMeta, updated, touch = false)
     }
 
     fun deleteSwipe(messageId: String) {
@@ -578,6 +607,8 @@ class ChatViewModel : ViewModel() {
         val summarySettings = repo.settings.value.extensions.summary
         val persona = chatService.personaFor(meta)
         val charName = st.character?.name ?: st.group?.name ?: "Character"
+        // In Auto-Compact mode, keep recent messages raw when compacting; in overlay mode, summarize all
+        val includeRecent = !summarySettings.compactHistory
         _state.update { it.copy(isSummarizing = true) }
         summaryJob?.cancel()
         summaryJob = viewModelScope.launch {
@@ -589,15 +620,20 @@ class ChatViewModel : ViewModel() {
                     userName = persona.name,
                     settings = summarySettings,
                     fullRebuild = fullRebuild,
-                    includeRecent = true,
+                    includeRecent = includeRecent,
                 )
             }.onSuccess { updatedSummary ->
                 val curMeta = _state.value.meta ?: meta
                 val updatedMeta = curMeta.copy(summary = updatedSummary)
-                _state.update { it.copy(meta = updatedMeta, isSummarizing = false, statusHint = "Story memory updated") }
+                val hint = if (summarySettings.compactHistory) {
+                    "Compacted ${updatedSummary.summarizedUpTo} older messages into Story Memory"
+                } else {
+                    "Story memory updated"
+                }
+                _state.update { it.copy(meta = updatedMeta, isSummarizing = false, statusHint = hint) }
                 repo.saveChatMeta(updatedMeta)
             }.onFailure { e ->
-                _state.update { it.copy(isSummarizing = false, error = "Summarize failed: ${e.message}") }
+                _state.update { it.copy(isSummarizing = false, error = "Compact failed: ${e.message}") }
             }
         }
     }
@@ -607,7 +643,9 @@ class ChatViewModel : ViewModel() {
         val meta = st.meta ?: return
         if (st.isSummarizing) return
         val sumSettings = repo.settings.value.extensions.summary
-        val contextSize = repo.activePreset().settings.contextSize
+        val preset = repo.activePreset().settings
+        val conn = repo.connection(repo.settings.value.activeConnectionId)
+        val contextSize = effectiveContextSize(preset, conn)
         if (!ContextSummarizer.shouldAutoSummarize(meta, st.messages, sumSettings, contextSize)) return
         val persona = chatService.personaFor(meta)
         val charName = st.character?.name ?: st.group?.name ?: "Character"
@@ -626,7 +664,10 @@ class ChatViewModel : ViewModel() {
             }.onSuccess { updatedSummary ->
                 val curMeta = _state.value.meta ?: meta
                 val updatedMeta = curMeta.copy(summary = updatedSummary)
-                _state.update { it.copy(meta = updatedMeta, isSummarizing = false) }
+                val hint = if (sumSettings.compactHistory) {
+                    "Auto-compacted ${updatedSummary.summarizedUpTo} older messages"
+                } else null
+                _state.update { it.copy(meta = updatedMeta, isSummarizing = false, statusHint = hint ?: it.statusHint) }
                 repo.saveChatMeta(updatedMeta)
             }.onFailure {
                 _state.update { it.copy(isSummarizing = false) }
@@ -728,6 +769,7 @@ class ChatViewModel : ViewModel() {
         val preset = repo.activePreset().settings
         val conn = repo.connection(repo.settings.value.activeConnectionId)
         val lorebooks = collectLorebooks(speaker, st.groupMembers)
+        val resolvedCtx = effectiveContextSize(preset, conn)
         val built = PromptBuilder.build(
             PromptInput(
                 type = GenType.NORMAL,
@@ -743,6 +785,7 @@ class ChatViewModel : ViewModel() {
                 lorebooks = lorebooks,
                 model = conn?.model.orEmpty(),
                 supportsPrefill = conn?.provider?.type == ApiType.CLAUDE || conn?.extendedSamplers == true,
+                effectiveContextSize = resolvedCtx,
             )
         )
         _state.update { it.copy(lastBuiltPrompt = built) }

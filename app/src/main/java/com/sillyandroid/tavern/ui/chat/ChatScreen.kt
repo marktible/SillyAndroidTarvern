@@ -339,6 +339,15 @@ fun ChatScreen(
                 heading = MaterialTheme.colorScheme.primary,
             )
 
+            val sumCfg = settings.extensions.summary
+            val compactBoundaryMsgId = remember(state.messages, state.meta?.summary, sumCfg.enabled, sumCfg.compactHistory) {
+                val sum = state.meta?.summary
+                if (sumCfg.enabled && sumCfg.compactHistory && sum != null && sum.content.isNotBlank() && sum.summarizedUpTo > 0) {
+                    val visible = state.messages.filter { !it.hidden && it.text.isNotBlank() }
+                    visible.getOrNull(sum.summarizedUpTo - 1)?.id
+                } else null
+            }
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -349,26 +358,64 @@ fun ChatScreen(
                     val isLast = index == state.messages.lastIndex
                     val isStreaming = state.isGenerating && state.streamingMessageId == msg.id
                     val canSwipe = !msg.isUser && !msg.isNarrator && (msg.swipes.size > 1 || (isLast && !state.isGenerating))
-                    MessageRow(
-                        msg = msg,
-                        index = index,
-                        isLast = isLast,
-                        isStreaming = isStreaming,
-                        canSwipe = canSwipe,
-                        canGenerateNextSwipe = isLast && !msg.isUser && !msg.isNarrator && !state.isGenerating,
-                        personaId = persona.id,
-                        personaAvatarVersion = persona.avatarVersion,
-                        charAvatarVersion = state.character?.takeIf { it.id == msg.characterId }?.avatarVersion
-                            ?: state.groupMembers.firstOrNull { it.id == msg.characterId }?.avatarVersion ?: 0,
-                        formatterColors = formatterColors,
-                        onLongPress = { activeMessageForMenu = index to msg },
-                        onSwipe = { target -> vm.swipeTo(msg.id, target) },
+                    Column(
                         modifier = Modifier.animateItem(
                             fadeInSpec = tween(220),
                             fadeOutSpec = tween(160),
                             placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                         ),
-                    )
+                    ) {
+                        MessageRow(
+                            msg = msg,
+                            index = index,
+                            isLast = isLast,
+                            isStreaming = isStreaming,
+                            canSwipe = canSwipe,
+                            canGenerateNextSwipe = isLast && !msg.isUser && !msg.isNarrator && !state.isGenerating,
+                            personaId = persona.id,
+                            personaAvatarVersion = persona.avatarVersion,
+                            charAvatarVersion = state.character?.takeIf { it.id == msg.characterId }?.avatarVersion
+                                ?: state.groupMembers.firstOrNull { it.id == msg.characterId }?.avatarVersion ?: 0,
+                            formatterColors = formatterColors,
+                            onLongPress = { activeMessageForMenu = index to msg },
+                            onSwipe = { target -> vm.swipeTo(msg.id, target) },
+                        )
+                        if (msg.id == compactBoundaryMsgId) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp, bottom = 4.dp)
+                                    .clickable { showSummarySheet = true },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Psychology,
+                                            null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            "Compacted into Story Memory above",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                            }
+                        }
+                    }
                 }
             }
 

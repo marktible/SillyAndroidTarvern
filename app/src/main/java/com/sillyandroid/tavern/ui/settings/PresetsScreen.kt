@@ -76,6 +76,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.effectiveContextSize
+import com.sillyandroid.tavern.api.formatContextTokens
 import com.sillyandroid.tavern.data.CardIO
 import com.sillyandroid.tavern.data.GenerationPreset
 import com.sillyandroid.tavern.data.GenerationSettings
@@ -83,7 +85,9 @@ import com.sillyandroid.tavern.data.PromptItem
 import com.sillyandroid.tavern.data.defaultPromptOrder
 import com.sillyandroid.tavern.data.newId
 import com.sillyandroid.tavern.ui.components.ConfirmDialog
+import com.sillyandroid.tavern.ui.components.ContextSizeControl
 import com.sillyandroid.tavern.ui.components.LabeledField
+import com.sillyandroid.tavern.ui.components.OptionalSliderRow
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SimpleTopBar
@@ -106,14 +110,17 @@ fun PresetsScreen(
     onOpenOnlineImport: () -> Unit,
 ) {
     val presets by Services.repo.presets.collectAsState()
+    val connections by Services.repo.connections.collectAsState()
     val settings by Services.repo.settings.collectAsState()
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
 
     val active = presets.firstOrNull { it.id == settings.activePresetId } ?: presets.firstOrNull() ?: GenerationPreset()
+    val activeConn = connections.firstOrNull { it.id == settings.activeConnectionId }
     val gs = active.settings
 
     var showMoreSamplers by remember { mutableStateOf(false) }
+    var refreshingModelLimit by remember { mutableStateOf(false) }
     var showUtilityPrompts by remember { mutableStateOf(false) }
     var editingPrompt by remember { mutableStateOf<PromptItem?>(null) }
     var addingCustomPrompt by remember { mutableStateOf(false) }
@@ -242,9 +249,46 @@ fun PresetsScreen(
 
             SectionHeader("Essentials")
             SettingsCard {
-                SliderRow("Temperature", gs.temperature, 0f..2f, format = { "%.2f".format(it) }, help = "Higher = more creative & varied", onChange = { v -> updateGs { it.copy(temperature = v) } })
-                SliderRow("Max Response Tokens", gs.maxTokens.toFloat(), 64f..4096f, format = { it.toInt().toString() }, onChange = { v -> updateGs { it.copy(maxTokens = v.toInt()) } })
-                SliderRow("Context Size (tokens)", gs.contextSize.toFloat(), 2048f..131072f, format = { it.toInt().toString() }, onChange = { v -> updateGs { it.copy(contextSize = v.toInt()) } })
+                OptionalSliderRow(
+                    title = "Temperature",
+                    value = gs.temperature,
+                    overridden = gs.overrideTemperature,
+                    range = 0f..2f,
+                    format = { "%.2f".format(it) },
+                    help = if (gs.overrideTemperature) "Higher = more creative & varied" else "Not sent — using model's default",
+                    onChange = { v, over -> updateGs { it.copy(temperature = v, overrideTemperature = over) } },
+                )
+                SliderRow("Max Response Tokens", gs.maxTokens.toFloat(), 64f..16384f, format = { it.toInt().toString() }, onChange = { v -> updateGs { it.copy(maxTokens = v.toInt()) } })
+                ContextSizeControl(
+                    autoContext = gs.autoContextSize,
+                    manualTokens = gs.contextSize,
+                    resolvedTokens = effectiveContextSize(gs, activeConn),
+                    modelLabel = activeConn?.model.orEmpty(),
+                    canRefresh = activeConn != null && activeConn.baseUrl.isNotBlank() && activeConn.model.isNotBlank(),
+                    refreshing = refreshingModelLimit,
+                    onSetAuto = { updateGs { it.copy(autoContextSize = true) } },
+                    onSetManual = { tokens -> updateGs { it.copy(autoContextSize = false, contextSize = tokens) } },
+                    onRefreshModelLimit = {
+                        val conn = activeConn ?: return@ContextSizeControl
+                        refreshingModelLimit = true
+                        scope.launch {
+                            val info = Services.llm.fetchModelInfo(conn)
+                            refreshingModelLimit = false
+                            if (info?.contextLength != null) {
+                                Services.repo.saveConnection(
+                                    conn.copy(
+                                        modelContextLength = info.contextLength,
+                                        modelMaxOutputTokens = info.maxOutputTokens ?: conn.modelMaxOutputTokens,
+                                        supportedParameters = info.supportedParameters.ifEmpty { conn.supportedParameters },
+                                    )
+                                )
+                                ctx.toast("Detected ${formatContextTokens(info.contextLength)} context for ${conn.model}")
+                            } else {
+                                ctx.toast("Could not detect context limit for ${conn.model}")
+                            }
+                        }
+                    },
+                )
                 SwitchRow("Stream responses", gs.stream, "Show tokens live as they are generated") { b -> updateGs { it.copy(stream = b) } }
             }
 
@@ -252,16 +296,40 @@ fun PresetsScreen(
             Spacer(Modifier.height(12.dp))
             ExpandableSettingsCard(
                 title = "More Samplers",
-                subtitle = "Top-P, Top-K, Min-P, penalties, seed & stop strings",
+                subtitle = "Top-P, Top-K, Min-P, penalties (leave on Model default to avoid overriding)",
                 expanded = showMoreSamplers,
                 onToggle = { showMoreSamplers = !showMoreSamplers },
             ) {
-                SliderRow("Top P", gs.topP, 0f..1f, format = { "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(topP = v) } })
-                SliderRow("Top K", gs.topK.toFloat(), 0f..200f, format = { if (it.toInt() == 0) "Off" else it.toInt().toString() }, onChange = { v -> updateGs { it.copy(topK = v.toInt()) } })
-                SliderRow("Min P", gs.minP, 0f..1f, format = { if (it < 0.005f) "Off" else "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(minP = v) } })
-                SliderRow("Frequency Penalty", gs.frequencyPenalty, -2f..2f, format = { "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(frequencyPenalty = v) } })
-                SliderRow("Presence Penalty", gs.presencePenalty, -2f..2f, format = { "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(presencePenalty = v) } })
-                SliderRow("Repetition Penalty", gs.repetitionPenalty, 1f..1.5f, format = { "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(repetitionPenalty = v) } })
+                OptionalSliderRow(
+                    title = "Top P",
+                    value = gs.topP,
+                    overridden = gs.overrideTopP,
+                    range = 0f..1f,
+                    format = { "%.2f".format(it) },
+                    help = if (gs.overrideTopP) "Nucleus sampling cutoff" else "Not sent — model default",
+                    onChange = { v, over -> updateGs { it.copy(topP = v, overrideTopP = over) } },
+                )
+                OptionalSliderRow(
+                    title = "Top K",
+                    value = gs.topK.toFloat(),
+                    overridden = gs.overrideTopK,
+                    range = 0f..200f,
+                    format = { if (it.toInt() == 0) "Off" else it.toInt().toString() },
+                    help = if (gs.overrideTopK) "Limits next token to top K candidates" else "Not sent — model default",
+                    onChange = { v, over -> updateGs { it.copy(topK = v.toInt(), overrideTopK = over && v.toInt() > 0) } },
+                )
+                OptionalSliderRow(
+                    title = "Min P",
+                    value = gs.minP,
+                    overridden = gs.overrideMinP,
+                    range = 0f..1f,
+                    format = { if (it < 0.005f) "Off" else "%.2f".format(it) },
+                    help = if (gs.overrideMinP) "Filters low-probability tokens relative to top choice" else "Not sent — model default",
+                    onChange = { v, over -> updateGs { it.copy(minP = v, overrideMinP = over && v >= 0.005f) } },
+                )
+                SliderRow("Frequency Penalty", gs.frequencyPenalty, -2f..2f, format = { if (it == 0f) "Default" else "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(frequencyPenalty = v) } })
+                SliderRow("Presence Penalty", gs.presencePenalty, -2f..2f, format = { if (it == 0f) "Default" else "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(presencePenalty = v) } })
+                SliderRow("Repetition Penalty", gs.repetitionPenalty, 1f..1.5f, format = { if (it <= 1.001f) "Default" else "%.2f".format(it) }, onChange = { v -> updateGs { it.copy(repetitionPenalty = v) } })
                 LabeledField(
                     label = "Seed (-1 for random)",
                     value = gs.seed.toString(),

@@ -70,6 +70,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.effectiveContextSize
+import com.sillyandroid.tavern.api.formatContextTokens
 import com.sillyandroid.tavern.data.AppJson
 import com.sillyandroid.tavern.data.ExtensionSettings
 import com.sillyandroid.tavern.data.PromptExtension
@@ -78,6 +80,7 @@ import com.sillyandroid.tavern.data.RegexScript
 import com.sillyandroid.tavern.data.SummarySettings
 import com.sillyandroid.tavern.data.SummaryStyle
 import com.sillyandroid.tavern.data.newId
+import com.sillyandroid.tavern.engine.ContextSummarizer
 import com.sillyandroid.tavern.ui.components.LabeledField
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SimpleTopBar
@@ -94,8 +97,13 @@ import kotlinx.coroutines.withContext
 fun ExtensionsScreen(onBack: () -> Unit) {
     val settings by Services.repo.settings.collectAsState()
     val connections by Services.repo.connections.collectAsState()
+    val presets by Services.repo.presets.collectAsState()
     val ext = settings.extensions
     val sum = ext.summary
+    val activeConn = connections.firstOrNull { it.id == settings.activeConnectionId }
+    val activePreset = presets.firstOrNull { it.id == settings.activePresetId } ?: presets.firstOrNull()
+    val resolvedCtx = activePreset?.let { effectiveContextSize(it.settings, activeConn) } ?: 16384
+    val resolvedTrigger = ContextSummarizer.effectiveCompactThreshold(sum, resolvedCtx)
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
 
@@ -160,17 +168,33 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                 .padding(top = 6.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            /* ---------------------------------------------------------- 1. Smart Context Summarization */
+            /* ---------------------------------------------------------- 1. Smart Context Summarization & Auto-Compact */
+            val summarySubtitle = when {
+                !sum.enabled -> "Disabled"
+                sum.compactHistory && sum.autoSummarize -> {
+                    val trig = if (resolvedTrigger < Int.MAX_VALUE) "@ ${formatContextTokens(resolvedTrigger)}" else "manual"
+                    "Auto-Compact $trig • Keep last ${sum.keepRecentMessages} raw"
+                }
+                sum.autoSummarize -> "${sum.style.label} • Overlay summary"
+                else -> "${sum.style.label} • Manual only"
+            }
             ExtensionModuleCard(
                 icon = Icons.Default.Psychology,
-                title = "Context Summarization",
-                subtitle = if (sum.enabled) "${sum.style.label} • Auto every ${sum.everyNMessages} msgs" else "Disabled",
+                title = "Auto-Compact & Story Memory",
+                subtitle = summarySubtitle,
                 checked = sum.enabled,
                 expanded = expandSummary,
                 onCheckedChange = { on -> updateSummary { it.copy(enabled = on) } },
                 onToggleExpand = { expandSummary = !expandSummary },
             ) {
-                SectionHeader("Summarization Style")
+                SwitchRow(
+                    title = "Auto-Compact older messages",
+                    subtitle = "Replace compacted turns with Story Memory in prompts (messages stay visible in chat)",
+                    checked = sum.compactHistory,
+                    onChange = { on -> updateSummary { it.copy(compactHistory = on) } },
+                )
+
+                SectionHeader("Memory Style")
                 FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SummaryStyle.entries.forEach { st ->
                         FilterChip(
@@ -188,34 +212,65 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                 )
 
                 SwitchRow(
-                    title = "Auto-summarize in background",
-                    subtitle = "Automatically folds older messages into Story Memory as you chat",
+                    title = "Auto-run in background",
+                    subtitle = "Compacts older turns automatically once context reaches your threshold",
                     checked = sum.autoSummarize,
                     onChange = { on -> updateSummary { it.copy(autoSummarize = on) } },
                 )
+
+                SliderRow(
+                    title = "Keep recent messages raw",
+                    value = sum.keepRecentMessages.toFloat(),
+                    range = 0f..24f,
+                    steps = 23,
+                    format = { "${it.toInt()} msgs" },
+                    help = "Preserves the active scene untouched while compacting older messages into memory",
+                    onChange = { v -> updateSummary { it.copy(keepRecentMessages = v.toInt()) } },
+                )
+
                 if (sum.autoSummarize) {
                     SliderRow(
-                        title = "Summarize every N messages",
-                        value = sum.everyNMessages.toFloat(),
-                        range = 4f..40f,
-                        format = { "${it.toInt()} msgs" },
-                        onChange = { v -> updateSummary { it.copy(everyNMessages = v.toInt()) } },
-                    )
-                    SliderRow(
-                        title = "Keep recent messages raw",
-                        value = sum.keepRecentMessages.toFloat(),
-                        range = 0f..12f,
-                        steps = 11,
-                        format = { "${it.toInt()} msgs" },
-                        help = "Leaves the active scene untouched while rolling older turns into memory",
-                        onChange = { v -> updateSummary { it.copy(keepRecentMessages = v.toInt()) } },
-                    )
-                    SliderRow(
-                        title = "Early trigger at context usage",
+                        title = "Compact at context usage",
                         value = sum.contextThresholdPercent.toFloat(),
                         range = 40f..95f,
                         format = { "${it.toInt()}%" },
+                        help = if (resolvedTrigger < Int.MAX_VALUE) {
+                            "With ${formatContextTokens(resolvedCtx)} context, compacts at ~${"%,d".format(resolvedTrigger)} tokens"
+                        } else "Percentage of your active model's context limit",
                         onChange = { v -> updateSummary { it.copy(contextThresholdPercent = v.toInt()) } },
+                    )
+
+                    SectionHeader("Max Tokens Before Compact")
+                    FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            0 to "No cap (% only)",
+                            8_000 to "8K",
+                            16_000 to "16K",
+                            32_000 to "32K",
+                            64_000 to "64K",
+                            128_000 to "128K",
+                        ).forEach { (cap, label) ->
+                            FilterChip(
+                                selected = sum.maxContextTokensBeforeCompact == cap,
+                                onClick = { updateSummary { it.copy(maxContextTokensBeforeCompact = cap) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Text(
+                        "Keeps roleplay crisp and affordable on 128K–2M context models by compacting before history balloons.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+
+                    SliderRow(
+                        title = "Or also every N messages",
+                        value = sum.everyNMessages.toFloat(),
+                        range = 0f..40f,
+                        format = { if (it.toInt() == 0) "Off" else "${it.toInt()} msgs" },
+                        help = "Leave Off to compact purely by context length (best for prompt caching)",
+                        onChange = { v -> updateSummary { it.copy(everyNMessages = v.toInt()) } },
                     )
                 }
 
@@ -223,7 +278,8 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                     title = "Target memory length",
                     value = sum.maxWords.toFloat(),
                     range = 80f..600f,
-                    format = { "~${it.toInt()} words" },
+                    format = { "~${it.toInt()}w (~${(it * 1.35f).toInt()}t)" },
+                    help = "How detailed the Story Memory summary should be",
                     onChange = { v -> updateSummary { it.copy(maxWords = v.toInt()) } },
                 )
 

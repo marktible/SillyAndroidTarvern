@@ -29,6 +29,8 @@ data class BuiltPrompt(
     val historyIncluded: Int,
     val historyTotal: Int,
     val activatedLore: List<String>,
+    val compactedCount: Int = 0,
+    val effectiveContextSize: Int = 0,
 )
 
 data class PromptInput(
@@ -46,6 +48,8 @@ data class PromptInput(
     val lorebooks: List<Lorebook>,
     val model: String,
     val supportsPrefill: Boolean,
+    /** Resolved context limit in tokens (from model metadata or manual preset override). */
+    val effectiveContextSize: Int = settings.contextSize,
     /** Text added as a user turn when the user sends an empty message (ST "send if empty"). */
     val extraUserTurn: String? = null,
 )
@@ -93,17 +97,22 @@ object PromptBuilder {
         )
         val m: (String) -> String = { Macros.substitute(it, ctx) }
 
-        // ---------------------------------------------------------- summary & prompt extensions
+        // ---------------------------------------------------------- summary & auto-compact
         val sumCfg = input.extensions.summary
         val summaryText = if (sumCfg.enabled && input.chat.summary.content.isNotBlank()) {
             m(ContextSummarizer.formatForPrompt(input.chat.summary.content, sumCfg.template))
         } else ""
+        val compactedCount = if (sumCfg.enabled && sumCfg.compactHistory && summaryText.isNotBlank() && input.chat.summary.summarizedUpTo > 0) {
+            input.chat.summary.summarizedUpTo.coerceIn(0, visible.size)
+        } else 0
+        val activeVisible = if (compactedCount > 0) visible.drop(compactedCount) else visible
         val activePromptExts = input.extensions.promptExtensions.filter { it.enabled && it.prompt.isNotBlank() }
 
         // ---------------------------------------------------------- world info
-        val baseScanTexts = visible.asReversed().map { if (input.wiSettings.includeNames) "${it.name}: ${it.text}" else it.text }
+        val baseScanTexts = activeVisible.asReversed().map { if (input.wiSettings.includeNames) "${it.name}: ${it.text}" else it.text }
         val scanTexts = if (summaryText.isNotBlank() && sumCfg.scanForWorldInfo) baseScanTexts + summaryText else baseScanTexts
-        val budgetTotal = s.contextSize - s.maxTokens
+        val ctxSize = input.effectiveContextSize.coerceAtLeast(2048)
+        val budgetTotal = (ctxSize - s.maxTokens).coerceAtLeast(512)
         val allEntries = input.lorebooks.flatMap { it.entries }
         val wi = WorldInfo.scan(allEntries, scanTexts, input.wiSettings, budgetTotal * input.wiSettings.budgetPercent / 100, m)
 
@@ -198,14 +207,15 @@ object PromptBuilder {
             tail += Slot("Impersonation Prompt", "system", m(s.impersonationPrompt))
 
         // continue handling
-        var historyMsgs = visible
+        var historyMsgs = activeVisible
         var prefill = if (input.type == GenType.IMPERSONATE) "" else m(s.assistantPrefill)
         if (input.type == GenType.CONTINUE) {
-            val last = visible.lastOrNull()
+            val last = activeVisible.lastOrNull() ?: visible.lastOrNull()
             if (last != null && s.continuePrefill && input.supportsPrefill && !last.isUser) {
-                historyMsgs = visible.dropLast(1)
+                historyMsgs = if (activeVisible.isNotEmpty()) activeVisible.dropLast(1) else emptyList()
                 prefill = (if (prefill.isNotBlank()) prefill + "\n\n" else "") + last.text
             } else if (s.continueNudgePrompt.isNotBlank()) {
+                if (historyMsgs.isEmpty() && last != null) historyMsgs = listOf(last)
                 tail += Slot("Continue Nudge", "system", m(s.continueNudgePrompt))
             }
         }
@@ -290,8 +300,10 @@ object PromptBuilder {
             parts = parts,
             totalTokens = parts.sumOf { it.tokens },
             historyIncluded = keptHistory.size,
-            historyTotal = historyApi.size,
+            historyTotal = visible.size,
             activatedLore = wi.activated.map { it.comment.ifBlank { it.key.firstOrNull() ?: "entry ${it.uid}" } },
+            compactedCount = compactedCount,
+            effectiveContextSize = ctxSize,
         )
     }
 

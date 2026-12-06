@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -30,6 +31,82 @@ import java.util.concurrent.TimeUnit
 class ApiException(message: String) : IOException(message)
 
 data class GenResult(val text: String, val reasoning: String)
+
+data class ModelInfo(
+    val id: String,
+    val contextLength: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val supportedParameters: List<String> = emptyList(),
+)
+
+/** Formats a token count cleanly (e.g. 16384 -> "16K", 1048576 -> "1M", 200000 -> "200K"). */
+fun formatContextTokens(tokens: Int): String = when {
+    tokens <= 0 -> "Auto"
+    tokens >= 1_000_000 -> {
+        val m = tokens / 1_000_000.0
+        if (tokens == 1_048_576 || tokens == 1_047_576 || tokens == 1_000_000) "1M"
+        else if (tokens == 2_097_152 || tokens == 2_000_000) "2M"
+        else if (m % 1.0 < 0.05) "${m.toInt()}M" else "%.1fM".format(m)
+    }
+    tokens >= 1000 -> {
+        val k = when (tokens) {
+            8192 -> 8
+            16384 -> 16
+            32768 -> 32
+            65536 -> 64
+            131072 -> 128
+            262144 -> 256
+            524288 -> 512
+            else -> (tokens + 500) / 1000
+        }
+        "${k}K"
+    }
+    else -> tokens.toString()
+}
+
+/**
+ * Fallback context-window lookup when a provider's `/models` endpoint doesn't advertise
+ * `context_length` (e.g. OpenAI, Anthropic, Google OpenAI-compat, Ollama).
+ */
+fun inferModelContextLength(modelId: String): Int? {
+    val m = modelId.trim().lowercase()
+    if (m.isBlank()) return null
+    return when {
+        "gemini-1.5-pro" in m -> 2_097_152
+        "gemini-2" in m || "gemini-1.5-flash" in m || "gemini-3" in m || "gemini-exp" in m -> 1_048_576
+        "llama-4-scout" in m -> 2_000_000
+        "llama-4-maverick" in m -> 1_000_000
+        "gpt-4.1" in m -> 1_047_576
+        "gpt-5" in m -> 400_000
+        "grok-4" in m -> 256_000
+        "claude-" in m -> 200_000
+        Regex("(^|/)o[134](-|$)").containsMatchIn(m) -> 200_000
+        "command-a" in m -> 256_000
+        "grok-3" in m || "grok-2" in m -> 131_072
+        "qwen3" in m || "qwen-3" in m || "qwen2.5" in m || "qwen-2.5" in m || "qwq" in m -> 131_072
+        "llama-3.1" in m || "llama-3.2" in m || "llama-3.3" in m || "llama3.1" in m || "llama3.2" in m || "llama3.3" in m -> 131_072
+        "deepseek" in m -> 128_000
+        "gpt-4o" in m || "gpt-4-turbo" in m -> 128_000
+        "mistral-large" in m || "mistral-medium" in m || "mistral-small" in m || "nemo" in m -> 128_000
+        "glm-4" in m || "kimi" in m || "moonshot" in m -> 128_000
+        "gemma-3" in m || "gemma3" in m -> 131_072
+        "gpt-4" in m -> 8_192
+        "gpt-3.5" in m -> 16_385
+        else -> null
+    }
+}
+
+/** Resolves the effective context size (in tokens) for a preset + active connection. */
+fun effectiveContextSize(s: GenerationSettings, conn: ConnectionProfile?): Int {
+    val raw = if (s.autoContextSize) {
+        conn?.modelContextLength?.takeIf { it >= 2048 }
+            ?: inferModelContextLength(conn?.model.orEmpty())
+            ?: s.contextSize
+    } else {
+        s.contextSize
+    }
+    return raw.coerceIn(2048, 2_097_152)
+}
 
 /**
  * Chat completion client for OpenAI-compatible APIs (OpenAI, OpenRouter, Gemini, DeepSeek,
@@ -66,26 +143,97 @@ class LlmClient {
 
     /* ------------------------------------------------------------------ models */
 
-    suspend fun listModels(p: ConnectionProfile): List<String> = withContext(Dispatchers.IO) {
+    suspend fun listModels(p: ConnectionProfile): List<String> = listModelsWithInfo(p).map { it.id }
+
+    suspend fun listModelsWithInfo(p: ConnectionProfile): List<ModelInfo> = withContext(Dispatchers.IO) {
         val req = Request.Builder().url("${base(p)}/models").auth(p).get().build()
         http.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException(errorMessage(resp.code, body))
-            val root = AppJson.parseToJsonElement(body)
-            val arr = when (root) {
-                is JsonArray -> root
-                is JsonObject -> (root["data"] as? JsonArray) ?: (root["models"] as? JsonArray) ?: JsonArray(emptyList())
-                else -> JsonArray(emptyList())
-            }
-            arr.mapNotNull { el ->
-                when (el) {
-                    is JsonPrimitive -> el.contentOrNull
-                    is JsonObject -> (el["id"] as? JsonPrimitive)?.contentOrNull ?: (el["name"] as? JsonPrimitive)?.contentOrNull
-                    else -> null
-                }
-            }.map { it.removePrefix("models/") }.distinct().sorted()
+            parseModelsResponse(body)
         }
     }
+
+    /** Fetches metadata for [p.model] from the provider's `/models` endpoint, falling back to known limits. */
+    suspend fun fetchModelInfo(p: ConnectionProfile): ModelInfo? {
+        val target = p.model.trim()
+        if (target.isBlank()) return null
+        val fromApi = runCatching { listModelsWithInfo(p) }.getOrNull()
+            ?.firstOrNull { it.id.equals(target, ignoreCase = true) || it.id.endsWith("/$target", ignoreCase = true) }
+        if (fromApi != null) {
+            return fromApi.copy(contextLength = fromApi.contextLength ?: inferModelContextLength(fromApi.id))
+        }
+        val inferred = inferModelContextLength(target)
+        return inferred?.let { ModelInfo(id = target, contextLength = it) }
+    }
+
+    internal fun parseModelsResponse(body: String): List<ModelInfo> {
+        val root = AppJson.parseToJsonElement(body)
+        val arr = when (root) {
+            is JsonArray -> root
+            is JsonObject -> (root["data"] as? JsonArray) ?: (root["models"] as? JsonArray) ?: JsonArray(emptyList())
+            else -> JsonArray(emptyList())
+        }
+        val byId = LinkedHashMap<String, ModelInfo>()
+        arr.forEach { el ->
+            val info = when (el) {
+                is JsonPrimitive -> el.contentOrNull?.removePrefix("models/")?.let { id ->
+                    ModelInfo(id = id, contextLength = inferModelContextLength(id))
+                }
+                is JsonObject -> parseModelObject(el)
+                else -> null
+            }
+            if (info != null && info.id.isNotBlank() && info.id !in byId) {
+                byId[info.id] = info
+            }
+        }
+        return byId.values.sortedBy { it.id.lowercase() }
+    }
+
+    private fun parseModelObject(o: JsonObject): ModelInfo? {
+        val id = ((o["id"] as? JsonPrimitive)?.contentOrNull
+            ?: (o["name"] as? JsonPrimitive)?.contentOrNull)
+            ?.removePrefix("models/")?.trim()
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val topProvider = o["top_provider"] as? JsonObject
+        val meta = o["meta"] as? JsonObject
+        val details = o["details"] as? JsonObject
+        val ctx = listOf(
+            o.intField("context_length"),
+            o.intField("context_window"),
+            o.intField("max_context_length"),
+            o.intField("max_model_len"),
+            o.intField("max_input_tokens"),
+            o.intField("input_token_limit"),
+            o.intField("inputTokenLimit"),
+            o.intField("max_context_tokens"),
+            o.intField("n_ctx"),
+            topProvider?.intField("context_length"),
+            meta?.intField("n_ctx_train"),
+            details?.intField("context_length"),
+        ).firstOrNull { it != null && it >= 1024 } ?: inferModelContextLength(id)
+
+        val maxOut = listOf(
+            o.intField("max_completion_tokens"),
+            o.intField("max_output_tokens"),
+            o.intField("output_token_limit"),
+            o.intField("outputTokenLimit"),
+            topProvider?.intField("max_completion_tokens"),
+        ).firstOrNull { it != null && it >= 64 }
+
+        val supported = (o["supported_parameters"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.lowercase() }
+            .orEmpty()
+
+        return ModelInfo(
+            id = id,
+            contextLength = ctx,
+            maxOutputTokens = maxOut,
+            supportedParameters = supported,
+        )
+    }
+
+    private fun JsonObject.intField(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
 
     /* ------------------------------------------------------------------ generation */
 
@@ -155,7 +303,10 @@ class LlmClient {
         return p.provider == Provider.OPENAI && (Regex("^o\\d").containsMatchIn(m) || m.startsWith("gpt-5"))
     }
 
-    private fun openAiBody(p: ConnectionProfile, s: GenerationSettings, messages: List<ApiMessage>, prefill: String, stream: Boolean): JsonObject {
+    private fun supportsParam(p: ConnectionProfile, name: String): Boolean =
+        p.supportedParameters.isEmpty() || name in p.supportedParameters
+
+    internal fun openAiBody(p: ConnectionProfile, s: GenerationSettings, messages: List<ApiMessage>, prefill: String, stream: Boolean): JsonObject {
         val reasoningModel = isReasoningOpenAiModel(p)
         return buildJsonObject {
             put("model", p.model)
@@ -169,17 +320,18 @@ class LlmClient {
                 if (p.requestReasoning && p.reasoningEffort != "auto") put("reasoning_effort", p.reasoningEffort)
             } else {
                 put("max_tokens", s.maxTokens)
-                put("temperature", s.temperature)
-                if (s.topP < 1f) put("top_p", s.topP)
-                if (s.frequencyPenalty != 0f) put("frequency_penalty", s.frequencyPenalty)
-                if (s.presencePenalty != 0f) put("presence_penalty", s.presencePenalty)
+                if (s.overrideTemperature && supportsParam(p, "temperature")) put("temperature", s.temperature)
+                if (s.overrideTopP && supportsParam(p, "top_p")) put("top_p", s.topP)
+                if (s.frequencyPenalty != 0f && supportsParam(p, "frequency_penalty")) put("frequency_penalty", s.frequencyPenalty)
+                if (s.presencePenalty != 0f && supportsParam(p, "presence_penalty")) put("presence_penalty", s.presencePenalty)
             }
-            if (s.seed >= 0) put("seed", s.seed)
-            if (s.stopStrings.isNotEmpty()) putJsonArray("stop") { s.stopStrings.take(4).forEach { add(JsonPrimitive(it)) } }
-            if (p.extendedSamplers) {
-                if (s.topK > 0) put("top_k", s.topK)
-                if (s.minP > 0f) put("min_p", s.minP)
-                if (s.repetitionPenalty != 1f) put("repetition_penalty", s.repetitionPenalty)
+            if (s.seed >= 0 && supportsParam(p, "seed")) put("seed", s.seed)
+            if (s.stopStrings.isNotEmpty() && supportsParam(p, "stop")) putJsonArray("stop") { s.stopStrings.take(4).forEach { add(JsonPrimitive(it)) } }
+            val allowExtended = p.extendedSamplers || p.supportedParameters.isNotEmpty()
+            if (allowExtended && !reasoningModel) {
+                if (s.overrideTopK && s.topK > 0 && supportsParam(p, "top_k")) put("top_k", s.topK)
+                if (s.overrideMinP && s.minP > 0f && supportsParam(p, "min_p")) put("min_p", s.minP)
+                if (s.repetitionPenalty != 1f && supportsParam(p, "repetition_penalty")) put("repetition_penalty", s.repetitionPenalty)
             }
             if (p.provider == Provider.OPENROUTER) {
                 if (p.requestReasoning) {
@@ -211,7 +363,7 @@ class LlmClient {
 
     /* ------------------------------------------------------------------ Claude */
 
-    private fun claudeBody(p: ConnectionProfile, s: GenerationSettings, messages: List<ApiMessage>, prefill: String, stream: Boolean): JsonObject {
+    internal fun claudeBody(p: ConnectionProfile, s: GenerationSettings, messages: List<ApiMessage>, prefill: String, stream: Boolean): JsonObject {
         val systemParts = messages.takeWhile { it.role == "system" }.map { it.content }
         val rest = messages.drop(systemParts.size).map { if (it.role == "system") ApiMessage("user", it.content) else it }
         val merged = mutableListOf<ApiMessage>()
@@ -242,9 +394,10 @@ class LlmClient {
                 putJsonObject("thinking") { put("type", "enabled"); put("budget_tokens", thinkingBudget) }
             } else {
                 put("max_tokens", s.maxTokens)
-                put("temperature", s.temperature.coerceIn(0f, 1f))
-                if (s.topP < 1f) put("top_p", s.topP)
-                if (s.topK > 0) put("top_k", s.topK)
+                if (s.overrideTemperature) put("temperature", s.temperature.coerceIn(0f, 1f))
+                // Newer Claude models reject sending both temperature and top_p together
+                if (s.overrideTopP && !s.overrideTemperature) put("top_p", s.topP)
+                if (s.overrideTopK && s.topK > 0) put("top_k", s.topK)
             }
             if (s.stopStrings.isNotEmpty()) putJsonArray("stop_sequences") { s.stopStrings.forEach { add(JsonPrimitive(it)) } }
         }

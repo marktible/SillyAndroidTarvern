@@ -17,14 +17,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.formatContextTokens
 import com.sillyandroid.tavern.engine.Tokens
 import java.io.File
 
@@ -259,6 +265,186 @@ fun SliderRow(
             keyboardType = KeyboardType.Decimal,
             onDismiss = { editing = false },
             onConfirm = { s -> s.replace(',', '.').toFloatOrNull()?.let { onChange(it); local = it }; editing = false },
+        )
+    }
+}
+
+/**
+ * Slider for an optional API sampler (temperature, top_p, top_k, min_p).
+ * When [overridden] is false, the parameter is omitted from API requests so the model's
+ * own default is used; dragging the slider or typing a number automatically enables override.
+ */
+@Composable
+fun OptionalSliderRow(
+    title: String,
+    value: Float,
+    overridden: Boolean,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (value: Float, overridden: Boolean) -> Unit,
+    steps: Int = 0,
+    format: (Float) -> String = { "%.2f".format(it) },
+    help: String? = null,
+) {
+    var editing by remember { mutableStateOf(false) }
+    var local by remember(value) { mutableFloatStateOf(value) }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (help != null) Text(help, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (overridden) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier.clickable { onChange(local, false) },
+                ) {
+                    Text(
+                        "Default",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (overridden) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.clickable { editing = true },
+            ) {
+                Text(
+                    if (overridden) format(local) else "Model default",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (overridden) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Slider(
+            value = local.coerceIn(range),
+            onValueChange = { local = it },
+            onValueChangeFinished = { onChange(local, true) },
+            valueRange = range,
+            steps = steps,
+        )
+    }
+    if (editing) {
+        TextInputDialog(
+            title = title,
+            initial = format(local),
+            keyboardType = KeyboardType.Decimal,
+            onDismiss = { editing = false },
+            onConfirm = { s ->
+                s.replace(',', '.').toFloatOrNull()?.let { v ->
+                    val clamped = v.coerceIn(range)
+                    local = clamped
+                    onChange(clamped, true)
+                }
+                editing = false
+            },
+        )
+    }
+}
+
+private val ContextSizePresets = listOf(
+    8_192 to "8K",
+    16_384 to "16K",
+    32_768 to "32K",
+    65_536 to "64K",
+    131_072 to "128K",
+    200_000 to "200K",
+    524_288 to "512K",
+    1_048_576 to "1M",
+    2_097_152 to "2M",
+)
+
+/** Clean context-length picker supporting Auto (fetched from model) and manual sizes up to 2M tokens. */
+@Composable
+fun ContextSizeControl(
+    autoContext: Boolean,
+    manualTokens: Int,
+    resolvedTokens: Int,
+    modelLabel: String,
+    canRefresh: Boolean = false,
+    refreshing: Boolean = false,
+    onSetAuto: () -> Unit,
+    onSetManual: (Int) -> Unit,
+    onRefreshModelLimit: (() -> Unit)? = null,
+) {
+    var editing by remember { mutableStateOf(false) }
+    Column(Modifier.padding(vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Context Size", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    if (autoContext) {
+                        val who = modelLabel.ifBlank { "active model" }
+                        "Auto from $who • ${"%,d".format(resolvedTokens)} tokens"
+                    } else {
+                        "Manual limit (2K – 2M tokens)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (autoContext && canRefresh && onRefreshModelLimit != null) {
+                IconButton(onClick = onRefreshModelLimit, enabled = !refreshing, modifier = Modifier.size(32.dp)) {
+                    if (refreshing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.Refresh, "Fetch model context limit", Modifier.size(18.dp))
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (autoContext) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.clickable { editing = true },
+            ) {
+                Text(
+                    if (autoContext) "Auto • ${formatContextTokens(resolvedTokens)}" else formatContextTokens(manualTokens),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (autoContext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            item {
+                FilterChip(
+                    selected = autoContext,
+                    onClick = onSetAuto,
+                    label = { Text("Auto") },
+                )
+            }
+            items(ContextSizePresets) { (tokens, label) ->
+                FilterChip(
+                    selected = !autoContext && manualTokens == tokens,
+                    onClick = { onSetManual(tokens) },
+                    label = { Text(label) },
+                )
+            }
+        }
+    }
+    if (editing) {
+        TextInputDialog(
+            title = "Custom Context Size (tokens)",
+            initial = (if (autoContext) resolvedTokens else manualTokens).toString(),
+            keyboardType = KeyboardType.Number,
+            onDismiss = { editing = false },
+            onConfirm = { txt ->
+                txt.replace(",", "").trim().toIntOrNull()?.let { v ->
+                    onSetManual(v.coerceIn(2048, 2_097_152))
+                }
+                editing = false
+            },
         )
     }
 }

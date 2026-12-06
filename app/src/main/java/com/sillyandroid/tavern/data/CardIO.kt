@@ -566,16 +566,26 @@ object CardIO {
         }
 
         val def = GenerationSettings()
+        val rawTemp = root.num("temperature")
+        val rawTopP = root.num("top_p")
+        val rawTopK = root.int("top_k")
+        val rawMinP = root.num("min_p")
+        val rawCtx = root.int("openai_max_context") ?: root.int("max_context")
         val settings = GenerationSettings(
-            temperature = (root.num("temperature") ?: def.temperature.toDouble()).toFloat(),
-            topP = (root.num("top_p") ?: def.topP.toDouble()).toFloat(),
-            topK = root.int("top_k") ?: def.topK,
-            minP = (root.num("min_p") ?: def.minP.toDouble()).toFloat(),
+            temperature = (rawTemp ?: def.temperature.toDouble()).toFloat(),
+            topP = (rawTopP ?: def.topP.toDouble()).toFloat(),
+            topK = rawTopK ?: def.topK,
+            minP = (rawMinP ?: def.minP.toDouble()).toFloat(),
+            overrideTemperature = rawTemp != null,
+            overrideTopP = rawTopP != null && rawTopP < 0.999,
+            overrideTopK = rawTopK != null && rawTopK > 0,
+            overrideMinP = rawMinP != null && rawMinP > 0.001,
             frequencyPenalty = (root.num("frequency_penalty") ?: def.frequencyPenalty.toDouble()).toFloat(),
             presencePenalty = (root.num("presence_penalty") ?: def.presencePenalty.toDouble()).toFloat(),
             repetitionPenalty = (root.num("repetition_penalty") ?: def.repetitionPenalty.toDouble()).toFloat(),
             maxTokens = root.int("openai_max_tokens") ?: root.int("max_tokens") ?: def.maxTokens,
-            contextSize = root.int("openai_max_context") ?: root.int("max_context") ?: def.contextSize,
+            contextSize = rawCtx ?: def.contextSize,
+            autoContextSize = rawCtx == null,
             stream = root.bool("stream_openai") ?: root.bool("stream") ?: def.stream,
             seed = root.int("seed") ?: def.seed,
             prompts = orderedPrompts,

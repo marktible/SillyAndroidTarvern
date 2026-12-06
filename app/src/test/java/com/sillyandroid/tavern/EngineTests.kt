@@ -1,19 +1,24 @@
 package com.sillyandroid.tavern
 
+import com.sillyandroid.tavern.api.LlmClient
 import com.sillyandroid.tavern.api.OnlineImporter
 import com.sillyandroid.tavern.api.OnlineNamespace
+import com.sillyandroid.tavern.api.effectiveContextSize
+import com.sillyandroid.tavern.api.inferModelContextLength
 import com.sillyandroid.tavern.api.splitThinking
 import com.sillyandroid.tavern.data.AuthorNote
 import com.sillyandroid.tavern.data.CardIO
 import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.ChatMeta
 import com.sillyandroid.tavern.data.ChatSummary
+import com.sillyandroid.tavern.data.ConnectionProfile
 import com.sillyandroid.tavern.data.ExtensionSettings
 import com.sillyandroid.tavern.data.GenerationSettings
 import com.sillyandroid.tavern.data.Lorebook
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.data.Persona
 import com.sillyandroid.tavern.data.PromptExtension
+import com.sillyandroid.tavern.data.Provider
 import com.sillyandroid.tavern.data.RegexScript
 import com.sillyandroid.tavern.data.SummarySettings
 import com.sillyandroid.tavern.data.WiLogic
@@ -21,6 +26,7 @@ import com.sillyandroid.tavern.data.WiPosition
 import com.sillyandroid.tavern.data.WorldEntry
 import com.sillyandroid.tavern.data.WorldInfoSettings
 import com.sillyandroid.tavern.engine.AiCreator
+import com.sillyandroid.tavern.engine.ApiMessage
 import com.sillyandroid.tavern.engine.ContextSummarizer
 import com.sillyandroid.tavern.engine.GenType
 import com.sillyandroid.tavern.engine.MacroContext
@@ -272,5 +278,146 @@ class EngineTests {
             isUser = false,
         )
         assertEquals("Hello there!", cleaned)
+    }
+
+    @Test
+    fun autoCompactDropsOldMessagesAndKeepsRecentRaw() {
+        val c = Character(name = "Seraphina")
+        val msgs = (1..10).map { i ->
+            Message(name = if (i % 2 == 1) "User" else "Seraphina", isUser = i % 2 == 1, swipes = listOf("UNIQUE_TURN_${i}_END"))
+        }
+        val meta = ChatMeta(
+            characterId = c.id,
+            summary = ChatSummary(content = "Earlier they crossed the frozen bridge.", summarizedUpTo = 6),
+        )
+        val builtCompact = PromptBuilder.build(
+            PromptInput(
+                type = GenType.NORMAL,
+                character = c,
+                persona = Persona(name = "User"),
+                chat = meta,
+                history = msgs,
+                settings = GenerationSettings(),
+                wiSettings = WorldInfoSettings(),
+                extensions = ExtensionSettings(summary = SummarySettings(enabled = true, compactHistory = true)),
+                lorebooks = emptyList(),
+                model = "test",
+                supportsPrefill = false,
+            )
+        )
+        val body = builtCompact.messages.joinToString("\n") { it.content }
+        assertEquals(6, builtCompact.compactedCount)
+        assertEquals(4, builtCompact.historyIncluded)
+        assertTrue("Story memory injected", body.contains("frozen bridge"))
+        assertFalse("Old compacted turn 1 omitted", body.contains("UNIQUE_TURN_1_END"))
+        assertFalse("Old compacted turn 6 omitted", body.contains("UNIQUE_TURN_6_END"))
+        assertTrue("Recent raw turn 7 kept", body.contains("UNIQUE_TURN_7_END"))
+        assertTrue("Recent raw turn 10 kept", body.contains("UNIQUE_TURN_10_END"))
+
+        // Overlay mode (compactHistory = false) still sends all 10 messages
+        val builtOverlay = PromptBuilder.build(
+            PromptInput(
+                type = GenType.NORMAL,
+                character = c,
+                persona = Persona(name = "User"),
+                chat = meta,
+                history = msgs,
+                settings = GenerationSettings(),
+                wiSettings = WorldInfoSettings(),
+                extensions = ExtensionSettings(summary = SummarySettings(enabled = true, compactHistory = false)),
+                lorebooks = emptyList(),
+                model = "test",
+                supportsPrefill = false,
+            )
+        )
+        assertEquals(0, builtOverlay.compactedCount)
+        assertEquals(10, builtOverlay.historyIncluded)
+    }
+
+    @Test
+    fun contextLengthAutoCompactTriggersByActiveTokensAndCap() {
+        val chunk = "word ".repeat(300) // ~375 tokens per message
+        val msgs = (1..12).map { Message(name = "User", isUser = true, swipes = listOf(chunk)) }
+        val cfg = SummarySettings(
+            enabled = true,
+            autoSummarize = true,
+            compactHistory = true,
+            contextThresholdPercent = 70,
+            maxContextTokensBeforeCompact = 3000,
+            everyNMessages = 0,
+            keepRecentMessages = 4,
+        )
+        // 1M context model, but cap is 3000 tokens; 12 msgs ~ 4500 tokens -> triggers!
+        assertTrue(ContextSummarizer.shouldAutoSummarize(ChatMeta(), msgs, cfg, contextSize = 1_048_576))
+        // After compacting up to 8, only 4 raw msgs (~1500 tokens) remain active -> must NOT re-trigger!
+        val compactedMeta = ChatMeta(summary = ChatSummary(content = "Short memory.", summarizedUpTo = 8))
+        assertFalse(ContextSummarizer.shouldAutoSummarize(compactedMeta, msgs, cfg, contextSize = 1_048_576))
+    }
+
+    @Test
+    fun modelMetadataParsingAndEffectiveContextSize() {
+        val client = LlmClient()
+        val json = """
+            {
+              "data": [
+                {"id": "google/gemini-2.5-pro", "context_length": 1048576, "supported_parameters": ["temperature", "top_p", "top_k"]},
+                {"id": "anthropic/claude-sonnet-4-5", "context_length": 200000, "top_provider": {"max_completion_tokens": 8192}},
+                {"id": "custom-1m", "inputTokenLimit": 2000000}
+              ]
+            }
+        """.trimIndent()
+        val parsed = client.parseModelsResponse(json)
+        assertEquals(3, parsed.size)
+        val gemini = parsed.first { it.id == "google/gemini-2.5-pro" }
+        assertEquals(1_048_576, gemini.contextLength)
+        assertTrue("top_k" in gemini.supportedParameters)
+        val custom = parsed.first { it.id == "custom-1m" }
+        assertEquals(2_000_000, custom.contextLength)
+
+        // Fallback inference
+        assertEquals(200_000, inferModelContextLength("claude-sonnet-4-5"))
+        assertEquals(1_048_576, inferModelContextLength("gemini-2.5-flash"))
+
+        // Auto vs manual effective context size
+        val conn = ConnectionProfile(model = "google/gemini-2.5-pro", modelContextLength = 1_048_576)
+        assertEquals(1_048_576, effectiveContextSize(GenerationSettings(autoContextSize = true, contextSize = 16384), conn))
+        assertEquals(524_288, effectiveContextSize(GenerationSettings(autoContextSize = false, contextSize = 524_288), conn))
+    }
+
+    @Test
+    fun samplersDoNotOverrideModelDefaultsUnlessEnabled() {
+        val client = LlmClient()
+        val conn = ConnectionProfile(provider = Provider.OPENROUTER, model = "deepseek/deepseek-chat", extendedSamplers = true)
+        val msgs = listOf(ApiMessage("user", "Hi"))
+
+        // Default GenerationSettings has all sampler overrides OFF -> none sent!
+        val defaultBody = client.openAiBody(conn, GenerationSettings(), msgs, "", stream = false)
+        assertFalse("temperature omitted by default", defaultBody.containsKey("temperature"))
+        assertFalse("top_p omitted by default", defaultBody.containsKey("top_p"))
+        assertFalse("top_k omitted by default", defaultBody.containsKey("top_k"))
+        assertFalse("min_p omitted by default", defaultBody.containsKey("min_p"))
+
+        // Explicit Top-K override ONLY -> only top_k sent, temperature & top_p still untouched!
+        val topKOnly = client.openAiBody(
+            conn,
+            GenerationSettings(topK = 40, overrideTopK = true),
+            msgs,
+            "",
+            stream = false,
+        )
+        assertFalse("temperature still omitted", topKOnly.containsKey("temperature"))
+        assertFalse("top_p still omitted", topKOnly.containsKey("top_p"))
+        assertTrue("top_k sent when overridden", topKOnly.containsKey("top_k"))
+
+        // Claude: default omits all samplers; overriding only top_p sends top_p without temperature
+        val claudeConn = ConnectionProfile(provider = Provider.CLAUDE, model = "claude-sonnet-4-5")
+        val claudeDefault = client.claudeBody(claudeConn, GenerationSettings(), msgs, "", stream = false)
+        assertFalse(claudeDefault.containsKey("temperature"))
+        assertFalse(claudeDefault.containsKey("top_p"))
+        assertFalse(claudeDefault.containsKey("top_k"))
+
+        val claudeTopP = client.claudeBody(claudeConn, GenerationSettings(topP = 0.9f, overrideTopP = true), msgs, "", stream = false)
+        assertFalse(claudeTopP.containsKey("temperature"))
+        assertTrue(claudeTopP.containsKey("top_p"))
     }
 }
