@@ -1,0 +1,395 @@
+package com.sillyandroid.tavern.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import java.util.UUID
+
+fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
+
+/* ----------------------------------------------------------------------------------------------
+ * Characters (mirrors the Character Card V2/V3 spec fields used by SillyTavern)
+ * -------------------------------------------------------------------------------------------- */
+
+@Serializable
+data class DepthPrompt(
+    val prompt: String = "",
+    val depth: Int = 4,
+    val role: String = "system",
+)
+
+@Serializable
+data class Character(
+    val id: String = newId(),
+    val name: String = "",
+    val description: String = "",
+    val personality: String = "",
+    val scenario: String = "",
+    val firstMes: String = "",
+    val mesExample: String = "",
+    val alternateGreetings: List<String> = emptyList(),
+    val groupOnlyGreetings: List<String> = emptyList(),
+    val systemPrompt: String = "",
+    val postHistoryInstructions: String = "",
+    val creatorNotes: String = "",
+    val creator: String = "",
+    val characterVersion: String = "",
+    val tags: List<String> = emptyList(),
+    val talkativeness: Float = 0.5f,
+    val fav: Boolean = false,
+    val depthPrompt: DepthPrompt = DepthPrompt(),
+    /** Lorebook ids linked to this character (ST "character world" + extra books). */
+    val lorebookIds: List<String> = emptyList(),
+    /** Unknown card extensions kept so exports stay lossless. */
+    val extensions: JsonObject = JsonObject(emptyMap()),
+    val createdAt: Long = System.currentTimeMillis(),
+    val avatarVersion: Long = 0,
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * Groups
+ * -------------------------------------------------------------------------------------------- */
+
+enum class ActivationStrategy { NATURAL, LIST, MANUAL }
+
+@Serializable
+data class Group(
+    val id: String = newId(),
+    val name: String = "",
+    val memberIds: List<String> = emptyList(),
+    val disabledMemberIds: List<String> = emptyList(),
+    val strategy: ActivationStrategy = ActivationStrategy.NATURAL,
+    val allowSelfResponses: Boolean = false,
+    val fav: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * Chats
+ * -------------------------------------------------------------------------------------------- */
+
+@Serializable
+data class AuthorNote(
+    val content: String = "",
+    /** 0 = after main prompt / story string, 1 = in-chat at depth, 2 = before main prompt */
+    val position: Int = 1,
+    val depth: Int = 4,
+    /** Insert every N user messages. 0 disables. */
+    val interval: Int = 1,
+    val role: String = "system",
+)
+
+@Serializable
+data class ChatMeta(
+    val id: String = newId(),
+    val title: String = "",
+    val characterId: String? = null,
+    val groupId: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val messageCount: Int = 0,
+    val lastMessage: String = "",
+    val authorNote: AuthorNote = AuthorNote(),
+    /** Persona locked to this chat (ST "lock persona to chat"). */
+    val personaId: String? = null,
+    /** Per-chat scenario override (ST chat_metadata.scenario). */
+    val scenarioOverride: String = "",
+)
+
+@Serializable
+data class Message(
+    val id: String = newId(),
+    val name: String = "",
+    val isUser: Boolean = false,
+    /** Narrator / system message shown in chat. */
+    val isNarrator: Boolean = false,
+    /** Hidden from the prompt (ST "ghost" / is_system). */
+    val hidden: Boolean = false,
+    val characterId: String? = null,
+    val sendDate: Long = System.currentTimeMillis(),
+    val swipes: List<String> = listOf(""),
+    val swipeId: Int = 0,
+    /** Reasoning / thinking text per swipe. */
+    val reasonings: List<String> = emptyList(),
+    val model: String = "",
+) {
+    val text: String get() = swipes.getOrElse(swipeId) { "" }
+    val reasoning: String get() = reasonings.getOrElse(swipeId) { "" }
+
+    fun withText(t: String): Message = copy(swipes = swipes.toMutableList().also {
+        if (swipeId in it.indices) it[swipeId] = t else it.add(t)
+    })
+
+    fun withReasoning(r: String): Message {
+        val list = reasonings.toMutableList()
+        while (list.size <= swipeId) list.add("")
+        list[swipeId] = r
+        return copy(reasonings = list)
+    }
+}
+
+/* ----------------------------------------------------------------------------------------------
+ * Personas
+ * -------------------------------------------------------------------------------------------- */
+
+@Serializable
+data class Persona(
+    val id: String = newId(),
+    val name: String = "User",
+    val description: String = "",
+    /** 0 = in prompt (persona description marker), 1 = top of AN, 2 = bottom of AN, 4 = at depth, 9 = none */
+    val position: Int = 0,
+    val depth: Int = 2,
+    val role: String = "system",
+    val avatarVersion: Long = 0,
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * API connections
+ * -------------------------------------------------------------------------------------------- */
+
+enum class ApiType { OPENAI_COMPATIBLE, CLAUDE }
+
+enum class Provider(
+    val label: String,
+    val type: ApiType,
+    val defaultUrl: String,
+    val needsKey: Boolean,
+    val extendedSamplers: Boolean,
+    val defaultModel: String = "",
+) {
+    OPENAI("OpenAI", ApiType.OPENAI_COMPATIBLE, "https://api.openai.com/v1", true, false, "gpt-4o-mini"),
+    CLAUDE("Anthropic Claude", ApiType.CLAUDE, "https://api.anthropic.com/v1", true, false, "claude-sonnet-4-5"),
+    GEMINI("Google Gemini", ApiType.OPENAI_COMPATIBLE, "https://generativelanguage.googleapis.com/v1beta/openai", true, false, "gemini-2.5-flash"),
+    OPENROUTER("OpenRouter", ApiType.OPENAI_COMPATIBLE, "https://openrouter.ai/api/v1", true, true),
+    DEEPSEEK("DeepSeek", ApiType.OPENAI_COMPATIBLE, "https://api.deepseek.com/v1", true, false, "deepseek-chat"),
+    MISTRAL("Mistral AI", ApiType.OPENAI_COMPATIBLE, "https://api.mistral.ai/v1", true, false, "mistral-large-latest"),
+    GROQ("Groq", ApiType.OPENAI_COMPATIBLE, "https://api.groq.com/openai/v1", true, false),
+    XAI("xAI Grok", ApiType.OPENAI_COMPATIBLE, "https://api.x.ai/v1", true, false, "grok-3-mini"),
+    NANOGPT("NanoGPT", ApiType.OPENAI_COMPATIBLE, "https://nano-gpt.com/api/v1", true, true),
+    KOBOLDCPP("KoboldCpp", ApiType.OPENAI_COMPATIBLE, "http://192.168.1.2:5001/v1", false, true),
+    OLLAMA("Ollama", ApiType.OPENAI_COMPATIBLE, "http://192.168.1.2:11434/v1", false, true),
+    LMSTUDIO("LM Studio", ApiType.OPENAI_COMPATIBLE, "http://192.168.1.2:1234/v1", false, true),
+    TEXTGEN("Text Gen WebUI (ooba)", ApiType.OPENAI_COMPATIBLE, "http://192.168.1.2:5000/v1", false, true),
+    CUSTOM("Custom (OpenAI-compatible)", ApiType.OPENAI_COMPATIBLE, "", false, true),
+}
+
+@Serializable
+data class ConnectionProfile(
+    val id: String = newId(),
+    val name: String = "",
+    val provider: Provider = Provider.OPENROUTER,
+    val baseUrl: String = provider.defaultUrl,
+    val apiKey: String = "",
+    val model: String = provider.defaultModel,
+    /** Send top_k / min_p / repetition_penalty (not accepted by every API). */
+    val extendedSamplers: Boolean = provider.extendedSamplers,
+    /** Extra headers, one "Name: value" per line. */
+    val customHeaders: String = "",
+    /** Ask the API to return reasoning (OpenRouter include_reasoning / Claude thinking). */
+    val requestReasoning: Boolean = false,
+    val reasoningEffort: String = "auto",
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * Generation preset / prompt manager
+ * -------------------------------------------------------------------------------------------- */
+
+@Serializable
+data class PromptItem(
+    val identifier: String,
+    val name: String,
+    val role: String = "system",
+    val content: String = "",
+    /** Marker prompts are filled from character / chat data. */
+    val marker: Boolean = false,
+    val enabled: Boolean = true,
+    /** Custom (user-created) prompts can be deleted. */
+    val custom: Boolean = false,
+    /** 0 = relative (in order), 1 = in-chat at depth */
+    val injectionPosition: Int = 0,
+    val injectionDepth: Int = 4,
+)
+
+object PromptIds {
+    const val MAIN = "main"
+    const val WI_BEFORE = "worldInfoBefore"
+    const val PERSONA = "personaDescription"
+    const val CHAR_DESC = "charDescription"
+    const val CHAR_PERSONALITY = "charPersonality"
+    const val SCENARIO = "scenario"
+    const val ENHANCE = "enhanceDefinitions"
+    const val NSFW = "nsfw"
+    const val WI_AFTER = "worldInfoAfter"
+    const val EXAMPLES = "dialogueExamples"
+    const val HISTORY = "chatHistory"
+    const val JAILBREAK = "jailbreak"
+}
+
+fun defaultPromptOrder(): List<PromptItem> = listOf(
+    PromptItem(PromptIds.MAIN, "Main Prompt", content = "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}."),
+    PromptItem(PromptIds.WI_BEFORE, "World Info (before)", marker = true),
+    PromptItem(PromptIds.PERSONA, "Persona Description", marker = true),
+    PromptItem(PromptIds.CHAR_DESC, "Char Description", marker = true),
+    PromptItem(PromptIds.CHAR_PERSONALITY, "Char Personality", marker = true),
+    PromptItem(PromptIds.SCENARIO, "Scenario", marker = true),
+    PromptItem(
+        PromptIds.ENHANCE, "Enhance Definitions", enabled = false,
+        content = "If you have more knowledge of {{char}}, add to the character's lore and personality to enhance them but keep the Character Sheet's definitions absolute.",
+    ),
+    PromptItem(PromptIds.NSFW, "Auxiliary Prompt", content = ""),
+    PromptItem(PromptIds.WI_AFTER, "World Info (after)", marker = true),
+    PromptItem(PromptIds.EXAMPLES, "Chat Examples", marker = true),
+    PromptItem(PromptIds.HISTORY, "Chat History", marker = true),
+    PromptItem(PromptIds.JAILBREAK, "Post-History Instructions", content = ""),
+)
+
+@Serializable
+data class GenerationSettings(
+    val temperature: Float = 1.0f,
+    val topP: Float = 1.0f,
+    val topK: Int = 0,
+    val minP: Float = 0f,
+    val frequencyPenalty: Float = 0f,
+    val presencePenalty: Float = 0f,
+    val repetitionPenalty: Float = 1f,
+    val maxTokens: Int = 400,
+    val contextSize: Int = 16384,
+    val stream: Boolean = true,
+    val seed: Int = -1,
+    val stopStrings: List<String> = emptyList(),
+
+    val prompts: List<PromptItem> = defaultPromptOrder(),
+    val impersonationPrompt: String = "[Write your next reply from the point of view of {{user}}, using the chat history so far as a guide. Don't write as {{char}} or system. Don't describe actions of {{char}}.]",
+    val newChatPrompt: String = "[Start a new Chat]",
+    val newGroupChatPrompt: String = "[Start a new group chat. Group members: {{group}}]",
+    val newExampleChatPrompt: String = "[Example Chat]",
+    val continueNudgePrompt: String = "[Continue your last message without repeating its original content.]",
+    val groupNudgePrompt: String = "[Write the next reply only as {{char}}.]",
+    val sendIfEmpty: String = "",
+    val assistantPrefill: String = "",
+    val continuePrefill: Boolean = false,
+    val preferCharacterPrompt: Boolean = true,
+    val preferCharacterJailbreak: Boolean = true,
+    val squashSystemMessages: Boolean = false,
+    /** Keep example dialogues even when the context is full. */
+    val pinExamples: Boolean = false,
+)
+
+@Serializable
+data class GenerationPreset(
+    val id: String = newId(),
+    val name: String = "Default",
+    val settings: GenerationSettings = GenerationSettings(),
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * World Info / Lorebooks (field names follow SillyTavern's world file format)
+ * -------------------------------------------------------------------------------------------- */
+
+object WiPosition {
+    const val BEFORE_CHAR = 0
+    const val AFTER_CHAR = 1
+    const val AN_TOP = 2
+    const val AN_BOTTOM = 3
+    const val AT_DEPTH = 4
+    const val EM_TOP = 5
+    const val EM_BOTTOM = 6
+}
+
+object WiLogic {
+    const val AND_ANY = 0
+    const val NOT_ALL = 1
+    const val NOT_ANY = 2
+    const val AND_ALL = 3
+}
+
+@Serializable
+data class WorldEntry(
+    val uid: Int = 0,
+    val key: List<String> = emptyList(),
+    val keysecondary: List<String> = emptyList(),
+    val comment: String = "",
+    val content: String = "",
+    val constant: Boolean = false,
+    val selective: Boolean = true,
+    val selectiveLogic: Int = WiLogic.AND_ANY,
+    val order: Int = 100,
+    val position: Int = WiPosition.BEFORE_CHAR,
+    val disable: Boolean = false,
+    val depth: Int = 4,
+    /** 0 system, 1 user, 2 assistant (ST numeric roles) */
+    val role: Int? = 0,
+    val probability: Int = 100,
+    val useProbability: Boolean = true,
+    val caseSensitive: Boolean? = null,
+    val matchWholeWords: Boolean? = null,
+    val excludeRecursion: Boolean = false,
+    val preventRecursion: Boolean = false,
+    val scanDepth: Int? = null,
+)
+
+@Serializable
+data class Lorebook(
+    val id: String = newId(),
+    val name: String = "",
+    val description: String = "",
+    val entries: List<WorldEntry> = emptyList(),
+)
+
+@Serializable
+data class WorldInfoSettings(
+    val activeGlobalIds: List<String> = emptyList(),
+    val scanDepth: Int = 2,
+    /** Budget as % of context. */
+    val budgetPercent: Int = 25,
+    val recursive: Boolean = true,
+    val maxRecursionSteps: Int = 3,
+    val caseSensitive: Boolean = false,
+    val matchWholeWords: Boolean = false,
+    val includeNames: Boolean = true,
+)
+
+/* ----------------------------------------------------------------------------------------------
+ * App settings
+ * -------------------------------------------------------------------------------------------- */
+
+enum class ThemeMode { SYSTEM, LIGHT, DARK, AMOLED }
+enum class ChatStyle { BUBBLES, FLAT }
+
+@Serializable
+data class AppearanceSettings(
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val accent: Long = 0xFFE8B86B,
+    val dynamicColor: Boolean = false,
+    val chatStyle: ChatStyle = ChatStyle.BUBBLES,
+    val fontScale: Float = 1.0f,
+    val showAvatars: Boolean = true,
+    val showTimestamps: Boolean = false,
+    val showTokenCounts: Boolean = false,
+    val enterToSend: Boolean = false,
+    val swipeGestures: Boolean = true,
+    val quoteColor: Long = 0xFFE8B86B,
+    val italicColor: Long = 0xFF9E9AA8,
+    val showReasoning: Boolean = true,
+)
+
+@Serializable
+data class CustomCatalogServer(
+    val id: String = newId(),
+    val name: String = "",
+    val url: String = "",
+)
+
+@Serializable
+data class AppSettings(
+    val activeConnectionId: String? = null,
+    val activePresetId: String? = null,
+    val defaultPersonaId: String? = null,
+    val appearance: AppearanceSettings = AppearanceSettings(),
+    val worldInfo: WorldInfoSettings = WorldInfoSettings(),
+    val customCatalogServers: List<CustomCatalogServer> = emptyList(),
+    val autoTitleChats: Boolean = true,
+    val onboarded: Boolean = false,
+    val guideCompleted: Boolean = false,
+)

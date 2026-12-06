@@ -1,0 +1,217 @@
+package com.sillyandroid.tavern
+
+import com.sillyandroid.tavern.api.OnlineImporter
+import com.sillyandroid.tavern.api.OnlineNamespace
+import com.sillyandroid.tavern.api.splitThinking
+import com.sillyandroid.tavern.data.AuthorNote
+import com.sillyandroid.tavern.data.CardIO
+import com.sillyandroid.tavern.data.Character
+import com.sillyandroid.tavern.data.ChatMeta
+import com.sillyandroid.tavern.data.GenerationSettings
+import com.sillyandroid.tavern.data.Lorebook
+import com.sillyandroid.tavern.data.Message
+import com.sillyandroid.tavern.data.Persona
+import com.sillyandroid.tavern.data.WiLogic
+import com.sillyandroid.tavern.data.WiPosition
+import com.sillyandroid.tavern.data.WorldEntry
+import com.sillyandroid.tavern.data.WorldInfoSettings
+import com.sillyandroid.tavern.engine.AiCreator
+import com.sillyandroid.tavern.engine.GenType
+import com.sillyandroid.tavern.engine.MacroContext
+import com.sillyandroid.tavern.engine.Macros
+import com.sillyandroid.tavern.engine.PromptBuilder
+import com.sillyandroid.tavern.engine.PromptInput
+import com.sillyandroid.tavern.engine.WorldInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EngineTests {
+
+    @Test
+    fun macrosSubstituteCoreAndHelpers() {
+        val ctx = MacroContext(user = "Alice", char = "Seraphina", scenario = "A cozy tavern")
+        assertEquals("Hello Alice from Seraphina!", Macros.substitute("Hello {{user}} from {{char}}!", ctx))
+        assertEquals("Alice meets Seraphina", Macros.substitute("<USER> meets <BOT>", ctx))
+        assertEquals("Keep  me", Macros.substitute("Keep {{// hidden comment }} me", ctx))
+        assertEquals("cba", Macros.substitute("{{reverse:abc}}", ctx))
+        val pick1 = Macros.substitute("{{pick::red::blue::green}}", ctx.copy(chatSeed = "seed1"))
+        val pick2 = Macros.substitute("{{pick::red::blue::green}}", ctx.copy(chatSeed = "seed1"))
+        assertEquals(pick1, pick2)
+        assertTrue(pick1 in listOf("red", "blue", "green"))
+        val roll = Macros.substitute("{{roll 2d6+3}}", ctx).toInt()
+        assertTrue(roll in 5..15)
+    }
+
+    @Test
+    fun worldInfoTriggersSelectiveAndRecursive() {
+        val entries = listOf(
+            WorldEntry(uid = 1, key = listOf("eldoria"), content = "Eldoria is ruled by Queen Lyra.", order = 100, position = WiPosition.BEFORE_CHAR),
+            WorldEntry(uid = 2, key = listOf("lyra"), content = "Queen Lyra wields a silver staff.", order = 110, position = WiPosition.AFTER_CHAR),
+            WorldEntry(uid = 3, key = listOf("tavern"), keysecondary = listOf("night"), selective = true, selectiveLogic = WiLogic.AND_ALL, content = "At night the tavern glows.", order = 120),
+            WorldEntry(uid = 4, constant = true, content = "Always here.", order = 90, position = WiPosition.AT_DEPTH, depth = 2),
+        )
+        val res = WorldInfo.scan(
+            entries = entries,
+            chatNewestFirst = listOf("User: Tell me about Eldoria and the tavern."),
+            settings = WorldInfoSettings(scanDepth = 2, recursive = true, maxRecursionSteps = 3),
+            budgetTokens = 2000,
+            macro = { it },
+        )
+        assertTrue(res.before.contains("Eldoria is ruled by Queen Lyra"))
+        assertTrue("Recursive trigger failed", res.after.contains("silver staff"))
+        assertFalse("Secondary key 'night' not present so should not activate", res.before.contains("tavern glows"))
+        assertEquals(1, res.depth.size)
+        assertEquals(2, res.depth[0].depth)
+    }
+
+    @Test
+    fun promptBuilderRespectsAuthorNoteDepthAndHiddenMessages() {
+        val c = Character(name = "Seraphina", description = "{{char}} is a guardian.", scenario = "Eldoria")
+        val p = Persona(name = "Traveler", description = "A wandering bard.")
+        val meta = ChatMeta(
+            title = "Test",
+            characterId = c.id,
+            authorNote = AuthorNote(content = "Stay atmospheric.", position = 1, depth = 1, interval = 1, role = "system"),
+        )
+        val history = listOf(
+            Message(name = "Seraphina", isUser = false, swipes = listOf("Welcome, Traveler.")),
+            Message(name = "Note", isNarrator = true, hidden = true, swipes = listOf("SECRET HIDDEN")),
+            Message(name = "Traveler", isUser = true, swipes = listOf("Hello there!")),
+        )
+        val built = PromptBuilder.build(
+            PromptInput(
+                type = GenType.NORMAL,
+                character = c,
+                persona = p,
+                chat = meta,
+                history = history,
+                settings = GenerationSettings(),
+                wiSettings = WorldInfoSettings(),
+                lorebooks = listOf(Lorebook(name = "World", entries = listOf(WorldEntry(uid = 1, constant = true, content = "Magic is real.")))),
+                model = "test-model",
+                supportsPrefill = false,
+            )
+        )
+        val allText = built.messages.joinToString("\n") { it.content }
+        assertTrue(allText.contains("Seraphina is a guardian."))
+        assertTrue(allText.contains("A wandering bard."))
+        assertTrue(allText.contains("Magic is real."))
+        assertTrue(allText.contains("Stay atmospheric."))
+        assertFalse("Hidden message must not be sent", allText.contains("SECRET HIDDEN"))
+        assertEquals("user", built.messages.last().role)
+        assertEquals("Hello there!", built.messages.last().content)
+    }
+
+    @Test
+    fun chatJsonlRoundTripPreservesSwipesAndNote() {
+        val meta = ChatMeta(
+            title = "Adventure",
+            authorNote = AuthorNote(content = "Keep pace brisk", depth = 3, position = 1, interval = 1, role = "system"),
+            scenarioOverride = "Stormy night",
+        )
+        val msgs = listOf(
+            Message(name = "Seraphina", isUser = false, swipes = listOf("Greeting 1", "Greeting 2"), swipeId = 1, reasonings = listOf("", "thought 2")),
+            Message(name = "User", isUser = true, swipes = listOf("Hi!")),
+        )
+        val jsonl = CardIO.exportChatJsonl(meta, msgs, "User", "Seraphina")
+        val imported = CardIO.importChatJsonl(jsonl) { "char1" }
+        assertEquals("Keep pace brisk", imported.authorNote.content)
+        assertEquals("Stormy night", imported.scenario)
+        assertEquals(2, imported.messages.size)
+        assertEquals(1, imported.messages[0].swipeId)
+        assertEquals("Greeting 2", imported.messages[0].text)
+        assertEquals("thought 2", imported.messages[0].reasoning)
+    }
+
+    @Test
+    fun splitThinkingExtractsInlineThinkBlock() {
+        val (clean, think) = splitThinking("<think>Let me plan...</think>\nHello there!")
+        assertEquals("Hello there!", clean)
+        assertEquals("Let me plan...", think)
+
+        val (streamingClean, streamingThink) = splitThinking("<think>Still thinking")
+        assertEquals("", streamingClean)
+        assertEquals("Still thinking", streamingThink)
+    }
+
+    @Test
+    fun onlineUrlParsersHandleSupportedSites() {
+        assertEquals(
+            "creator/seraphina" to OnlineNamespace.CHARACTERS,
+            OnlineImporter.parseChubPath("https://chub.ai/characters/creator/seraphina?ref=foo"),
+        )
+        assertEquals(
+            "lorebooks/creator/eldoria" to OnlineNamespace.LOREBOOKS,
+            OnlineImporter.parseChubPath("https://www.characterhub.org/lorebooks/creator/eldoria"),
+        )
+        assertEquals(
+            "creator/char" to OnlineNamespace.CHARACTERS,
+            OnlineImporter.parseChubPath("creator/char"),
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/user/repo/main/card.json",
+            OnlineImporter.normalizeGithubUrl("https://github.com/user/repo/blob/main/card.json"),
+        )
+        assertEquals(
+            "7adb0ed8-d818-55c8-20b3-506980fb40f0",
+            OnlineImporter.extractUuid("https://pygmalion.chat/character/7adb0ed8-d818-55c8-20b3-506980fb40f0"),
+        )
+        assertEquals(
+            "abc123def",
+            OnlineImporter.parseRisuUuid("https://realm.risuai.net/character/abc123def"),
+        )
+        assertEquals(
+            "alice/mage",
+            OnlineImporter.parseAiccSlug("https://aicharactercards.com/charactercards/fantasy/alice/mage/"),
+        )
+    }
+
+    @Test
+    fun sillyTavernPresetRoundTrips() {
+        val raw = """
+            {
+              "temperature": 0.85,
+              "top_p": 0.92,
+              "openai_max_tokens": 512,
+              "openai_max_context": 32768,
+              "stream_openai": true,
+              "prompts": [
+                {"identifier": "main", "name": "Main Prompt", "role": "system", "content": "Be vivid.", "system_prompt": true},
+                {"identifier": "chatHistory", "name": "Chat History", "marker": true, "system_prompt": true},
+                {"identifier": "my_custom", "name": "Style Rule", "role": "system", "content": "Short paragraphs.", "injection_position": 1, "injection_depth": 2}
+              ],
+              "prompt_order": [
+                {"character_id": 100001, "order": [
+                  {"identifier": "main", "enabled": true},
+                  {"identifier": "chatHistory", "enabled": true},
+                  {"identifier": "my_custom", "enabled": false}
+                ]}
+              ]
+            }
+        """.trimIndent()
+        val imported = CardIO.importPreset(raw, "MyPreset.json")
+        assertEquals("MyPreset", imported.name)
+        assertEquals(0.85f, imported.settings.temperature, 0.001f)
+        assertEquals(512, imported.settings.maxTokens)
+        assertEquals(32768, imported.settings.contextSize)
+        assertEquals(3, imported.settings.prompts.size)
+        assertEquals("Be vivid.", imported.settings.prompts[0].content)
+        assertFalse(imported.settings.prompts[2].enabled)
+        assertEquals(1, imported.settings.prompts[2].injectionPosition)
+        assertEquals(2, imported.settings.prompts[2].injectionDepth)
+
+        val exported = CardIO.exportPreset(imported)
+        val reimported = CardIO.importPreset(exported, "again.json")
+        assertEquals(imported.settings.maxTokens, reimported.settings.maxTokens)
+        assertEquals(imported.settings.prompts.map { it.identifier }, reimported.settings.prompts.map { it.identifier })
+    }
+
+    @Test
+    fun aiCreatorExtractsJsonFromFencedReply() {
+        val raw = "Sure! Here is your card:\n```json\n{\"name\": \"Lyra\", \"description\": \"A starlight weaver.\"}\n```\nEnjoy!"
+        val obj = AiCreator.extractJsonObject(raw)
+        assertEquals("Lyra", obj["name"].toString().trim('"'))
+    }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A tankard with a speech bubble -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFE8B86B"
+        android:pathData="M36,40h28a2,2 0,0 1,2 2v26a8,8 0,0 1,-8 8h-16a8,8 0,0 1,-8 -8v-26a2,2 0,0 1,2 -2z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#FFE8B86B" android:strokeWidth="5"
+        android:pathData="M66,47h4a6,6 0,0 1,6 6v6a6,6 0,0 1,-6 6h-4"/>
+    <path android:fillColor="#FFFFF4E0"
+        android:pathData="M34,42c0,-6 5,-9 9,-8c2,-4 8,-5 11,-2c4,-3 11,-1 12,4c4,0 6,4 4,7h-36z"/>
+    <path android:fillColor="#FF2A1F3D"
+        android:pathData="M44,50h4v20h-4zM54,50h4v20h-4z"/>
+</vector>
