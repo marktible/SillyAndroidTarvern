@@ -67,6 +67,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
@@ -86,6 +87,7 @@ import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SimpleTopBar
 import com.sillyandroid.tavern.ui.components.SliderRow
 import com.sillyandroid.tavern.ui.components.SwitchRow
+import com.sillyandroid.tavern.ui.components.TextInputDialog
 import com.sillyandroid.tavern.ui.components.readBytes
 import com.sillyandroid.tavern.ui.components.toast
 import kotlinx.coroutines.Dispatchers
@@ -118,6 +120,7 @@ fun ExtensionsScreen(onBack: () -> Unit) {
     var isNewRegex by remember { mutableStateOf(false) }
     var editingPromptExt by remember { mutableStateOf<PromptExtension?>(null) }
     var isNewPromptExt by remember { mutableStateOf(false) }
+    var editingCompactCap by remember { mutableStateOf(false) }
 
     fun updateExt(transform: (ExtensionSettings) -> ExtensionSettings) {
         scope.launch { Services.repo.updateSettings { it.copy(extensions = transform(it.extensions)) } }
@@ -240,15 +243,38 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                         onChange = { v -> updateSummary { it.copy(contextThresholdPercent = v.toInt()) } },
                     )
 
-                    SectionHeader("Max Tokens Before Compact")
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "OPTIONAL TOKEN CAP",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.clickable { editingCompactCap = true },
+                        ) {
+                            Text(
+                                if (sum.maxContextTokensBeforeCompact <= 0) "No cap" else formatContextTokens(sum.maxContextTokensBeforeCompact),
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                     FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(
                             0 to "No cap (% only)",
-                            8_000 to "8K",
                             16_000 to "16K",
                             32_000 to "32K",
                             64_000 to "64K",
                             128_000 to "128K",
+                            256_000 to "256K",
+                            512_000 to "512K",
+                            1_048_576 to "1M",
                         ).forEach { (cap, label) ->
                             FilterChip(
                                 selected = sum.maxContextTokensBeforeCompact == cap,
@@ -258,7 +284,7 @@ fun ExtensionsScreen(onBack: () -> Unit) {
                         }
                     }
                     Text(
-                        "Keeps roleplay crisp and affordable on 128K–2M context models by compacting before history balloons.",
+                        "Default is No cap (follows % of your model's full context). Pick a cap or tap the badge to enter a custom limit.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
@@ -479,6 +505,22 @@ fun ExtensionsScreen(onBack: () -> Unit) {
     }
 
     /* ---------------------------------------------------------- Editor Sheets */
+
+    if (editingCompactCap) {
+        TextInputDialog(
+            title = "Max Tokens Before Compact (0 = No cap)",
+            initial = sum.maxContextTokensBeforeCompact.toString(),
+            keyboardType = KeyboardType.Number,
+            onDismiss = { editingCompactCap = false },
+            onConfirm = { txt ->
+                val v = txt.replace(",", "").trim().toIntOrNull()
+                if (v != null) {
+                    updateSummary { it.copy(maxContextTokensBeforeCompact = if (v <= 0) 0 else v.coerceIn(2_048, 2_097_152)) }
+                }
+                editingCompactCap = false
+            },
+        )
+    }
 
     editingQr?.let { initial ->
         var label by remember(initial) { mutableStateOf(initial.label) }

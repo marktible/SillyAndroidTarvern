@@ -13,8 +13,18 @@ android {
         applicationId = "com.sillyandroid.tavern"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.2.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val envPath = System.getenv("SIGNING_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+            storeFile = if (envPath != null) file(envPath) else file("release-signing.jks")
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "sillyandroid"
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "sillyandroid"
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "sillyandroid"
+        }
     }
 
     buildTypes {
@@ -22,8 +32,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key so the release APK is installable out of the box.
-            signingConfig = signingConfigs.getByName("debug")
+            // Consistent release signing key across GitHub Actions & local builds so updates install cleanly without signature conflicts.
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

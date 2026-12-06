@@ -427,8 +427,8 @@ data class SummarySettings(
     val compactHistory: Boolean = true,
     /** Trigger auto-compact when active prompt reaches this % of effective context size (0 = disabled). */
     val contextThresholdPercent: Int = 70,
-    /** Optional token cap to trigger compaction early on huge-context models (0 = use % of context only). */
-    val maxContextTokensBeforeCompact: Int = 16000,
+    /** Optional token cap to trigger compaction early on huge-context models (0 = no cap, follow % of context). */
+    val maxContextTokensBeforeCompact: Int = 0,
     /** Optional message-count trigger (0 = trigger by context length only). */
     val everyNMessages: Int = 0,
     /** Keep the latest N messages raw & unsummarized so the active scene stays fresh. */

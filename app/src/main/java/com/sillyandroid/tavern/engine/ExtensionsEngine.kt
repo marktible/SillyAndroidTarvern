@@ -1,6 +1,7 @@
 package com.sillyandroid.tavern.engine
 
 import com.sillyandroid.tavern.Services
+import com.sillyandroid.tavern.api.effectiveContextSize
 import com.sillyandroid.tavern.api.splitThinking
 import com.sillyandroid.tavern.data.ChatMeta
 import com.sillyandroid.tavern.data.ChatSummary
@@ -96,8 +97,10 @@ object ContextSummarizer {
             return meta.summary.copy(summarizedUpTo = targetUpTo, updatedAt = System.currentTimeMillis())
         }
 
-        // Format transcript, trimming oldest chunks if extremely large so we never overflow the summary model
-        val transcript = buildTranscript(slice, maxTokens = 9000)
+        // Scale transcript budget to the summarizer model's context window (up to 128K input tokens per pass)
+        val summarizerCtx = effectiveContextSize(GenerationSettings(autoContextSize = true, contextSize = 32_768), conn)
+        val transcriptBudget = ((summarizerCtx.toLong() * 60L) / 100L).coerceIn(8_000L, 128_000L).toInt()
+        val transcript = buildTranscript(slice, maxTokens = transcriptBudget)
         val systemPrompt = buildSystemPrompt(settings, charName, userName)
         val userPrompt = buildString {
             if (existing.isNotBlank()) {
@@ -114,8 +117,8 @@ object ContextSummarizer {
         val genSettings = GenerationSettings(
             temperature = 0.35f,
             overrideTemperature = true,
-            maxTokens = (settings.maxWords * 2).coerceIn(256, 1600),
-            contextSize = 16384,
+            maxTokens = (settings.maxWords * 2).coerceIn(256, 2048),
+            contextSize = summarizerCtx,
             stream = false,
         )
 
