@@ -13,8 +13,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        run: |
+          git --version
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -26,15 +28,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit tests & build release APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk "SillyAndroidTavern-${GITHUB_REF_NAME}.apk"
-
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "Silly Tavern for Android ${{ github.ref_name }}"
-          generate_release_notes: true
-          files: "SillyAndroidTavern-${GITHUB_REF_NAME}.apk"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK="SillyAndroidTavern-${GITHUB_REF_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          gh release create "${GITHUB_REF_NAME}" "$APK" \
+            --title "Silly Tavern for Android ${GITHUB_REF_NAME}" \
+            --generate-notes
