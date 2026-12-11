@@ -13,6 +13,7 @@ import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.ChatMeta
 import com.sillyandroid.tavern.data.ChatSummary
 import com.sillyandroid.tavern.data.Group
+import com.sillyandroid.tavern.data.ImageGenTriggerMode
 import com.sillyandroid.tavern.data.Lorebook
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.data.QuickReply
@@ -61,6 +62,7 @@ class ChatViewModel : ViewModel() {
 
     private var genJob: Job? = null
     private var summaryJob: Job? = null
+    private var imageJob: Job? = null
 
     fun load(chatId: String) {
         if (_state.value.chatId == chatId && _state.value.meta != null) {
@@ -177,9 +179,13 @@ class ChatViewModel : ViewModel() {
                 summarizeNow(fullRebuild = arg.equals("full", ignoreCase = true))
                 return true
             }
+            "/img", "/imagine", "/image" -> {
+                generateSceneImage(customPrompt = arg.takeIf { it.isNotBlank() })
+                return true
+            }
             "/help" -> {
                 _state.update {
-                    it.copy(statusHint = "Commands: /sys <text>, /comment <hidden>, /note <text>, /compact, /summarize, /continue, /impersonate, /regen, /roll 1d20")
+                    it.copy(statusHint = "Commands: /img [prompt], /sys <text>, /comment <hidden>, /note <text>, /compact, /continue, /impersonate, /regen, /roll 1d20")
                 }
                 return true
             }
@@ -477,6 +483,7 @@ class ChatViewModel : ViewModel() {
                     val latestMeta = _state.value.meta ?: meta
                     persist(latestMeta, _state.value.messages)
                     maybeAutoSummarize()
+                    maybeAutoGenerateImage(targetMsgId)
                 }
             } catch (_: CancellationException) {
                 // Handled by stopGeneration
@@ -794,5 +801,107 @@ class ChatViewModel : ViewModel() {
 
     private fun persist(meta: ChatMeta, messages: List<Message>, touch: Boolean = true) {
         viewModelScope.launch { repo.saveChat(meta, messages, touch = touch) }
+    }
+
+    /* ------------------------------------------------------------------ local image generation */
+
+    fun cancelImageGeneration() {
+        Services.imageGen.cancelActive()
+        imageJob?.cancel()
+        imageJob = null
+    }
+
+    fun generateSceneImage(customPrompt: String? = null) {
+        val st = _state.value
+        val target = st.messages.lastOrNull { !it.isUser && !it.isNarrator }
+            ?: st.messages.lastOrNull()
+        if (target != null && customPrompt.isNullOrBlank()) {
+            generateImageForMessage(target.id, customPrompt = null)
+        } else if (target != null && !target.isUser && customPrompt != null) {
+            generateImageForMessage(target.id, customPrompt = customPrompt)
+        } else {
+            // Standalone illustrated scene message
+            val meta = st.meta ?: return
+            val prompt = customPrompt?.trim().orEmpty().ifBlank { "atmospheric fantasy scene, detailed illustration" }
+            val placeholder = Message(
+                name = "Scene",
+                isUser = false,
+                isNarrator = true,
+                hidden = true,
+                swipes = listOf("*$prompt*"),
+            )
+            val updated = st.messages + placeholder
+            _state.update { it.copy(messages = updated) }
+            persist(meta, updated)
+            generateImageForMessage(placeholder.id, customPrompt = prompt)
+        }
+    }
+
+    fun generateImageForMessage(messageId: String, customPrompt: String? = null) {
+        val st = _state.value
+        val meta = st.meta ?: return
+        val msg = st.messages.firstOrNull { it.id == messageId } ?: return
+        val cfg = repo.settings.value.imageGen
+        if (!Services.imageGen.isReady(cfg)) {
+            _state.update {
+                it.copy(error = "Local image model not ready. Open Settings -> Local Image Generation to download a model.")
+            }
+            return
+        }
+        val speaker = st.groupMembers.firstOrNull { it.id == msg.characterId } ?: st.character
+        val recentCtx = st.messages.takeLast(4).joinToString(" ") { "${it.name}: ${it.text.take(120)}" }
+
+        imageJob?.cancel()
+        imageJob = viewModelScope.launch {
+            runCatching {
+                val prompt = customPrompt?.trim()?.takeIf { it.isNotBlank() }
+                    ?: Services.imageGen.buildScenePrompt(
+                        character = speaker,
+                        sceneText = msg.text,
+                        recentContext = recentCtx,
+                        cfg = cfg,
+                    )
+                Services.imageGen.generate(
+                    rawPrompt = prompt,
+                    targetMessageId = messageId,
+                )
+            }.onSuccess { result ->
+                updateMessageInState(messageId) { m -> m.withImage(result.fileName, result.prompt) }
+                val latestMeta = _state.value.meta ?: meta
+                persist(latestMeta, _state.value.messages, touch = false)
+                _state.update { it.copy(statusHint = "Generated image in %.1fs".format(result.elapsedMs / 1000f)) }
+            }.onFailure { e ->
+                if (e !is CancellationException) {
+                    _state.update { it.copy(error = "Image gen failed: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun removeMessageImage(messageId: String) {
+        val st = _state.value
+        val meta = st.meta ?: return
+        val existing = st.messages.firstOrNull { it.id == messageId }?.imagePath.orEmpty()
+        updateMessageInState(messageId) { m -> m.withImage("", "") }
+        persist(meta, _state.value.messages, touch = false)
+        if (existing.isNotBlank()) {
+            viewModelScope.launch { runCatching { repo.generatedImageFile(existing).delete() } }
+        }
+    }
+
+    private fun maybeAutoGenerateImage(targetMsgId: String) {
+        val cfg = repo.settings.value.imageGen
+        if (!cfg.enabled || cfg.triggerMode == ImageGenTriggerMode.MANUAL) return
+        if (!Services.imageGen.isReady(cfg)) return
+        val st = _state.value
+        val aiCount = st.messages.count { !it.isUser && !it.isNarrator }
+        val shouldRun = when (cfg.triggerMode) {
+            ImageGenTriggerMode.AUTO_EVERY_REPLY -> true
+            ImageGenTriggerMode.AUTO_EVERY_N -> aiCount > 0 && (aiCount % cfg.autoEveryNReplies.coerceAtLeast(1) == 0)
+            ImageGenTriggerMode.MANUAL -> false
+        }
+        if (shouldRun) {
+            generateImageForMessage(targetMsgId, customPrompt = null)
+        }
     }
 }

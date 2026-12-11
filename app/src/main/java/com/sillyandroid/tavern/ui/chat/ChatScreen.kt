@@ -34,6 +34,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -66,6 +69,7 @@ import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Psychology
@@ -75,6 +79,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
@@ -84,6 +89,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -91,8 +98,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -110,6 +119,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
@@ -118,10 +128,15 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
+import coil.compose.AsyncImage
 import com.sillyandroid.tavern.Services
 import com.sillyandroid.tavern.data.ChatStyle
+import com.sillyandroid.tavern.data.ImageGenTriggerMode
 import com.sillyandroid.tavern.data.Message
+import com.sillyandroid.tavern.imagegen.ImageGenCatalog
 import com.sillyandroid.tavern.engine.Tokens
 import com.sillyandroid.tavern.ui.components.CharacterAvatar
 import com.sillyandroid.tavern.ui.components.GroupAvatar
@@ -141,7 +156,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     chatId: String,
@@ -151,6 +166,7 @@ fun ChatScreen(
     onEditGroup: (String) -> Unit,
     onOpenConnections: () -> Unit,
     onOpenPresets: () -> Unit,
+    onOpenImageGen: () -> Unit,
     vm: ChatViewModel = viewModel(),
 ) {
     LaunchedEffect(chatId) { vm.load(chatId) }
@@ -158,6 +174,7 @@ fun ChatScreen(
     val state by vm.state.collectAsState()
     val settings by Services.repo.settings.collectAsState()
     val connections by Services.repo.connections.collectAsState()
+    val imageGenProgress by Services.imageGen.progress.collectAsState()
     val appearance = LocalAppearance.current
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -175,6 +192,8 @@ fun ChatScreen(
     var showChatHistory by remember { mutableStateOf(false) }
     var showPromptInspector by remember { mutableStateOf(false) }
     var showNarratorDialog by remember { mutableStateOf(false) }
+    var showImagineSheet by remember { mutableStateOf(false) }
+    var viewingImageMessage by remember { mutableStateOf<Message?>(null) }
     var activeMessageForMenu by remember { mutableStateOf<Pair<Int, Message>?>(null) }
     var editingMessage by remember { mutableStateOf<Message?>(null) }
 
@@ -272,6 +291,13 @@ fun ChatScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showImagineSheet = true }) {
+                        Icon(
+                            Icons.Default.Image,
+                            "Local Image Gen",
+                            tint = if (settings.imageGen.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     IconButton(onClick = { showQuickSamplers = true }) {
                         Icon(Icons.Default.Tune, "Quick Samplers")
                     }
@@ -296,6 +322,49 @@ fun ChatScreen(
                 exit = fadeOut(tween(220)),
             ) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            }
+
+            // Local image generation live progress banner
+            AnimatedVisibility(
+                visible = imageGenProgress.active,
+                enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut(),
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Image, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Local Image: ${imageGenProgress.stage}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "Stop",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { vm.cancelImageGeneration() }.padding(horizontal = 6.dp),
+                            )
+                        }
+                        if (imageGenProgress.totalSteps > 0 && imageGenProgress.step > 0) {
+                            LinearProgressIndicator(
+                                progress = { imageGenProgress.fraction },
+                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)))
+                        }
+                    }
+                }
             }
 
             // Error banner
@@ -379,6 +448,7 @@ fun ChatScreen(
                             formatterColors = formatterColors,
                             onLongPress = { activeMessageForMenu = index to msg },
                             onSwipe = { target -> vm.swipeTo(msg.id, target) },
+                            onOpenImage = { viewingImageMessage = msg },
                         )
                         if (msg.id == compactBoundaryMsgId) {
                             Row(
@@ -524,6 +594,13 @@ fun ChatScreen(
                                 modifier = Modifier.weight(1f),
                             )
                             QuickActionTile(
+                                icon = Icons.Default.Image,
+                                label = if (settings.imageGen.enabled && settings.imageGen.triggerMode != ImageGenTriggerMode.MANUAL) "Imagine •" else "Imagine",
+                                highlighted = settings.imageGen.enabled,
+                                onClick = { showQuickBar = false; showImagineSheet = true },
+                                modifier = Modifier.weight(1f),
+                            )
+                            QuickActionTile(
                                 icon = Icons.Default.Person,
                                 label = "Narrator",
                                 onClick = { showQuickBar = false; showNarratorDialog = true },
@@ -632,6 +709,16 @@ fun ChatScreen(
                 ctx.toast("Copied")
                 activeMessageForMenu = null
             },
+            onIllustrate = {
+                activeMessageForMenu = null
+                vm.generateImageForMessage(msg.id)
+            },
+            onRemoveImage = if (msg.imagePath.isNotBlank()) {
+                {
+                    activeMessageForMenu = null
+                    vm.removeMessageImage(msg.id)
+                }
+            } else null,
             onRegenerate = { activeMessageForMenu = null; vm.regenerateLast() },
             onContinue = { activeMessageForMenu = null; vm.continueLast() },
             onBranch = {
@@ -676,6 +763,7 @@ fun ChatScreen(
             state = state,
             onDismiss = { showToolsSheet = false },
             onSummary = { showToolsSheet = false; showSummarySheet = true },
+            onImageGenSettings = { showToolsSheet = false; onOpenImageGen() },
             onAuthorNote = { showToolsSheet = false; showAuthorNote = true },
             onChatHistory = { showToolsSheet = false; showChatHistory = true },
             onNewChat = {
@@ -772,6 +860,171 @@ fun ChatScreen(
             onOpenConnections = { showQuickSamplers = false; onOpenConnections() },
         )
     }
+
+    // Imagine / Local Image Gen Quick Sheet
+    if (showImagineSheet) {
+        var customPrompt by remember { mutableStateOf("") }
+        val imgCfg = settings.imageGen
+        val activeModel = remember(imgCfg.activeModelId, imgCfg.customModels) {
+            ImageGenCatalog.findById(imgCfg.activeModelId, imgCfg.customModels)
+        }
+        val modelReady = Services.imageGen.isReady(imgCfg)
+
+        ModalBottomSheet(onDismissRequest = { showImagineSheet = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(
+                Modifier
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Image, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Local Image Generation", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            if (modelReady && activeModel != null) "${activeModel.name} • ${imgCfg.width}×${imgCfg.height} • ${imgCfg.steps} steps"
+                            else "No model downloaded yet",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { showImagineSheet = false; onOpenImageGen() }) {
+                        Text("Models")
+                    }
+                }
+
+                // Quick switch between Manual Choice vs Auto Every Reply vs Auto Every N
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ImageGenTriggerMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = imgCfg.triggerMode == mode && (imgCfg.enabled || mode == ImageGenTriggerMode.MANUAL),
+                            onClick = {
+                                scope.launch {
+                                    Services.repo.updateSettings { st ->
+                                        st.copy(
+                                            imageGen = st.imageGen.copy(
+                                                enabled = true,
+                                                triggerMode = mode,
+                                            )
+                                        )
+                                    }
+                                }
+                            },
+                            label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+
+                if (!modelReady) {
+                    Button(
+                        onClick = { showImagineSheet = false; onOpenImageGen() },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("Download a Local Model")
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = customPrompt,
+                        onValueChange = { customPrompt = it },
+                        label = { Text("Custom prompt (optional)") },
+                        placeholder = { Text("Leave blank to auto-illustrate the latest scene...") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            val p = customPrompt.trim().takeIf { it.isNotBlank() }
+                            showImagineSheet = false
+                            vm.generateSceneImage(p)
+                        },
+                        enabled = !imageGenProgress.active,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (customPrompt.isBlank()) "Illustrate Current Scene" else "Generate Custom Scene")
+                    }
+                }
+            }
+        }
+    }
+
+    // Full-screen Lightbox Viewer for generated images
+    viewingImageMessage?.let { msg ->
+        val file = remember(msg.imagePath) { Services.repo.generatedImageFile(msg.imagePath) }
+        if (msg.imagePath.isNotBlank() && file.exists()) {
+            Dialog(
+                onDismissRequest = { viewingImageMessage = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.94f),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding()
+                            .padding(16.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(msg.name, style = MaterialTheme.typography.titleMedium, color = Color.White, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { viewingImageMessage = null }) {
+                                Icon(Icons.Default.Close, "Close", tint = Color.White)
+                            }
+                        }
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            AsyncImage(
+                                model = file,
+                                contentDescription = msg.imagePrompt,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
+                            )
+                        }
+                        if (msg.imagePrompt.isNotBlank()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                msg.imagePrompt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.78f),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    viewingImageMessage = null
+                                    vm.removeMessageImage(msg.id)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Remove", color = Color.White) }
+                            Button(
+                                onClick = {
+                                    viewingImageMessage = null
+                                    vm.generateImageForMessage(msg.id)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.Refresh, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Regenerate")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            viewingImageMessage = null
+        }
+    }
 }
 
 /* ==============================================================================================
@@ -793,6 +1046,7 @@ private fun MessageRow(
     formatterColors: MessageFormatter.Colors,
     onLongPress: () -> Unit,
     onSwipe: (Int) -> Unit,
+    onOpenImage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val appearance = LocalAppearance.current
@@ -849,6 +1103,22 @@ private fun MessageRow(
                 if (msg.hidden) {
                     Text("Hidden note", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
+                if (msg.imagePath.isNotBlank()) {
+                    val imgFile = remember(msg.imagePath) { Services.repo.generatedImageFile(msg.imagePath) }
+                    if (imgFile.exists()) {
+                        AsyncImage(
+                            model = imgFile,
+                            contentDescription = msg.imagePrompt,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenImage),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
                 Text(
                     formatted,
                     style = MaterialTheme.typography.bodyMedium,
@@ -892,6 +1162,7 @@ private fun MessageRow(
                 showReasoning = appearance.showReasoning,
                 formatterColors = formatterColors,
                 textColor = MaterialTheme.colorScheme.onSurface,
+                onOpenImage = onOpenImage,
             )
             if (canSwipe) {
                 Spacer(Modifier.height(6.dp))
@@ -951,6 +1222,7 @@ private fun MessageRow(
                             showReasoning = appearance.showReasoning,
                             formatterColors = formatterColors,
                             textColor = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            onOpenImage = onOpenImage,
                         )
                     }
                 }
@@ -976,6 +1248,7 @@ private fun AnimatedSwipeBody(
     showReasoning: Boolean,
     formatterColors: MessageFormatter.Colors,
     textColor: Color,
+    onOpenImage: () -> Unit,
 ) {
     AnimatedContent(
         targetState = msg.swipeId,
@@ -989,11 +1262,28 @@ private fun AnimatedSwipeBody(
     ) { swipeIdx ->
         val text = msg.swipes.getOrElse(swipeIdx) { "" }
         val reasoning = msg.reasonings.getOrElse(swipeIdx) { "" }
+        val imagePath = msg.imagePaths.getOrElse(swipeIdx) { "" }
         val formatted = remember(text, formatterColors) { MessageFormatter.format(text, formatterColors) }
         Column {
             if (showReasoning && reasoning.isNotBlank()) {
                 ReasoningBlock(reasoning, isStreaming && text.isBlank())
                 Spacer(Modifier.height(6.dp))
+            }
+            if (imagePath.isNotBlank()) {
+                val imgFile = remember(imagePath) { Services.repo.generatedImageFile(imagePath) }
+                if (imgFile.exists()) {
+                    AsyncImage(
+                        model = imgFile,
+                        contentDescription = msg.imagePrompts.getOrElse(swipeIdx) { "" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenImage),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
             }
             if (text.isEmpty() && isStreaming) {
                 TypingIndicator()

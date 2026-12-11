@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Restore
@@ -34,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.sillyandroid.tavern.Services
 import com.sillyandroid.tavern.data.CardIO
+import com.sillyandroid.tavern.imagegen.ImageGenCatalog
 import com.sillyandroid.tavern.ui.components.SectionHeader
 import com.sillyandroid.tavern.ui.components.SettingsCard
 import com.sillyandroid.tavern.ui.components.SettingsItem
@@ -51,6 +53,7 @@ fun SettingsScreen(
     onOpenConnections: () -> Unit,
     onOpenPresets: () -> Unit,
     onOpenExtensions: () -> Unit,
+    onOpenImageGen: () -> Unit,
     onOpenPersonas: () -> Unit,
     onOpenLorebooks: () -> Unit,
     onOpenAppearance: () -> Unit,
@@ -141,6 +144,20 @@ fun SettingsScreen(
                     icon = Icons.Default.Extension,
                     onClick = onOpenExtensions,
                 )
+                HorizontalDivider(Modifier.padding(start = 68.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                val imgCfg = settings.imageGen
+                val activeImgModel = ImageGenCatalog.findById(imgCfg.activeModelId, imgCfg.customModels)
+                val imgSubtitle = if (imgCfg.enabled && activeImgModel != null) {
+                    "${activeImgModel.name} • ${imgCfg.triggerMode.label}"
+                } else {
+                    "On-device Vulkan GPU / CPU • Download SDXL, Z-Image & SD models"
+                }
+                SettingsItem(
+                    title = "Local Image Generation",
+                    subtitle = imgSubtitle,
+                    icon = Icons.Default.Image,
+                    onClick = onOpenImageGen,
+                )
             }
 
             SectionHeader("Roleplay World")
@@ -161,7 +178,7 @@ fun SettingsScreen(
                 HorizontalDivider(Modifier.padding(start = 68.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 SettingsItem(
                     title = "Import Online",
-                    subtitle = "Browse Chub.ai or paste links for cards, lorebooks & presets",
+                    subtitle = "Browse Chub, Wyvern, Pygmalion, RisuRealm or paste URLs",
                     icon = Icons.Default.Public,
                     onClick = onOpenOnlineImport,
                 )

@@ -13,8 +13,8 @@ android {
         applicationId = "com.sillyandroid.tavern"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.2"
+        versionCode = 6
+        versionName = "1.3.0"
     }
 
     signingConfigs {
@@ -48,6 +48,9 @@ android {
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 

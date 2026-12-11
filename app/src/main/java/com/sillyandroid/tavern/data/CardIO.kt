@@ -34,6 +34,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -165,18 +166,139 @@ data class ImportedCard(val character: Character, val avatarPng: ByteArray?, val
 
 object CardIO {
 
+    fun isZip(bytes: ByteArray): Boolean =
+        bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte() &&
+            (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte()) &&
+            (bytes[3] == 0x04.toByte() || bytes[3] == 0x06.toByte())
+
     fun importAny(bytes: ByteArray, fileName: String?): ImportedCard {
-        return if (Png.isPng(bytes)) {
-            val texts = Png.readText(bytes)
-            val b64 = texts["ccv3"] ?: texts["chara"] ?: throw IllegalArgumentException("This PNG has no character data")
-            val json = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
-            val (c, book) = parseCardJson(json)
-            ImportedCard(c, bytes, book)
-        } else {
-            val text = String(bytes, Charsets.UTF_8)
-            val (c, book) = parseCardJson(text)
-            ImportedCard(c.copy(name = c.name.ifBlank { fileName?.substringBeforeLast('.') ?: "Unnamed" }), null, book)
+        return when {
+            Png.isPng(bytes) -> {
+                val texts = Png.readText(bytes)
+                val b64 = texts["ccv3"] ?: texts["chara"] ?: throw IllegalArgumentException("This PNG has no character data")
+                val json = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                val (c, book) = parseCardJson(json)
+                ImportedCard(c, bytes, book)
+            }
+            isZip(bytes) -> importCharxStream(bytes.inputStream(), fileName)
+            else -> {
+                val text = String(bytes, Charsets.UTF_8)
+                val (c, book) = parseCardJson(text)
+                ImportedCard(c.copy(name = c.name.ifBlank { fileName?.substringBeforeLast('.') ?: "Unnamed" }), null, book)
+            }
         }
+    }
+
+    /**
+     * Parses a CharX (.charx / ZIP) V3 character archive from a local [file] using random-access [ZipFile]
+     * so huge archives with large embedded galleries never exhaust memory.
+     */
+    fun importCharxFile(file: File, fileName: String?): ImportedCard {
+        ZipFile(file).use { zf ->
+            val cardEntry = zf.getEntry("card.json")
+                ?: zf.entries().asSequence().firstOrNull { !it.isDirectory && it.name.endsWith("/card.json", ignoreCase = true) }
+                ?: throw IllegalArgumentException("CharX archive is missing card.json")
+            val json = zf.getInputStream(cardEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val (c, book) = parseCardJson(json)
+            val preferredAssetPath = findMainIconAssetPath(json)
+            val allEntries = zf.entries().asSequence().filter { !it.isDirectory }.toList()
+            val iconEntry = pickBestCharxIconEntry(allEntries.map { it.name }, preferredAssetPath)?.let { name ->
+                zf.getEntry(name)
+            }
+            val avatarPng = iconEntry?.takeIf { it.size in 1..(16L * 1024 * 1024) }?.let { entry ->
+                val raw = zf.getInputStream(entry).use { it.readBytes() }
+                if (Png.isPng(raw)) raw else runCatching { Images.toPng(raw) }.getOrNull()
+            }
+            return ImportedCard(
+                character = c.copy(name = c.name.ifBlank { fileName?.substringBeforeLast('.') ?: "Unnamed" }),
+                avatarPng = avatarPng,
+                embeddedBook = book,
+            )
+        }
+    }
+
+    /** Streaming CharX (.charx / ZIP) parser for byte arrays and streams. */
+    fun importCharxStream(input: InputStream, fileName: String?): ImportedCard {
+        var cardJson: String? = null
+        val iconCandidates = linkedMapOf<String, ByteArray>()
+        ZipInputStream(input).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                if (!entry.isDirectory) {
+                    val lower = name.lowercase()
+                    when {
+                        lower == "card.json" || lower.endsWith("/card.json") -> {
+                            cardJson = zip.readBytes().toString(Charsets.UTF_8)
+                        }
+                        isImagePath(lower) && (lower.contains("icon") || iconCandidates.size < 3) -> {
+                            val bytes = readBounded(zip, 8 * 1024 * 1024)
+                            if (bytes != null) iconCandidates[name] = bytes
+                        }
+                    }
+                }
+                zip.closeEntry()
+                entry = zip.nextEntry
+            }
+        }
+        val json = cardJson ?: throw IllegalArgumentException("CharX archive is missing card.json")
+        val (c, book) = parseCardJson(json)
+        val preferred = findMainIconAssetPath(json)
+        val bestName = pickBestCharxIconEntry(iconCandidates.keys.toList(), preferred)
+        val avatarPng = bestName?.let { iconCandidates[it] }?.let { raw ->
+            if (Png.isPng(raw)) raw else runCatching { Images.toPng(raw) }.getOrNull()
+        }
+        return ImportedCard(
+            character = c.copy(name = c.name.ifBlank { fileName?.substringBeforeLast('.') ?: "Unnamed" }),
+            avatarPng = avatarPng,
+            embeddedBook = book,
+        )
+    }
+
+    private fun isImagePath(lowerPath: String): Boolean =
+        lowerPath.endsWith(".png") || lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") || lowerPath.endsWith(".webp")
+
+    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun findMainIconAssetPath(cardJson: String): String? = runCatching {
+        val root = parseJsonObject(cardJson)
+        val assets = (root.obj("data") ?: root).arr("assets") ?: return@runCatching null
+        val iconAsset = assets.mapNotNull { it as? JsonObject }.firstOrNull {
+            it.str("type").equals("icon", ignoreCase = true) && it.str("name").equals("main", ignoreCase = true)
+        } ?: assets.mapNotNull { it as? JsonObject }.firstOrNull {
+            it.str("type").equals("icon", ignoreCase = true)
+        }
+        val uri = iconAsset?.str("uri").orEmpty()
+        when {
+            uri.startsWith("embeded://", ignoreCase = true) -> uri.removePrefix("embeded://").trimStart('/')
+            uri.startsWith("embedded://", ignoreCase = true) -> uri.removePrefix("embedded://").trimStart('/')
+            else -> null
+        }
+    }.getOrNull()
+
+    private fun pickBestCharxIconEntry(entryNames: List<String>, preferredPath: String?): String? {
+        if (!preferredPath.isNullOrBlank()) {
+            entryNames.firstOrNull { it.equals(preferredPath, ignoreCase = true) }?.let { return it }
+        }
+        val images = entryNames.filter { isImagePath(it.lowercase()) }
+        return images.firstOrNull { it.lowercase().contains("assets/icon/") && it.lowercase().contains("main") }
+            ?: images.firstOrNull { it.lowercase().contains("assets/icon/") && it.lowercase().contains("iconx.") }
+            ?: images.firstOrNull { it.lowercase().contains("assets/icon/") && it.lowercase().endsWith("/1.png") }
+            ?: images.firstOrNull { it.lowercase().contains("assets/icon/") }
+            ?: images.firstOrNull { it.lowercase().contains("icon") }
+            ?: images.firstOrNull()
     }
 
     fun parseCardJson(json: String): Pair<Character, Lorebook?> {

@@ -16,9 +16,14 @@ A native Android (Kotlin + Jetpack Compose + Material 3) roleplay client inspire
   - Reorderable Prompt Manager with custom prompts, utility prompts, prefill, and macros (`{{char}}`, `{{user}}`, `{{persona}}`, `{{scenario}}`, `{{original}}`, `{{random}}`, `{{pick}}`, `{{roll}}`, etc.).
   - SillyTavern OpenAI Generation Preset `.json` import/export.
   - Group Chats (`Natural`, `List`, and `Manual` turn order).
+- **Local On-Device Image Generation (Vulkan GPU + ARM64 CPU)**:
+  - Powered natively by `stable-diffusion.cpp` (`arm64-v8a`, Vulkan compute shaders with cooperative matrix & dot-product acceleration + ARMv8.2 FP16/DotProd/I8MM CPU fallback), tuned for **Snapdragon 8 Gen 5 / Adreno GPU**.
+  - **Automatic or Manual Choice**: generate automatically on every AI reply, every N replies, or on-demand via the Chat **Imagine** button, long-pressing any message (`Illustrate`), `/img [prompt]`, or **Generate Local Portrait** in the Character Editor.
+  - **Built-in Model Manager**: 14 verified downloadable models across Fast Turbo (DreamShaper 8 LCM, SDXL Turbo Q8, DreamShaper XL v2.1 Turbo), Next-Gen DiT (Z-Image Turbo Q4_K/Q2_K), Anime (Counterfeit V2.5, Illustrious XL, Kohaku XL, Animagine XL), Photoreal (Realistic Vision V5.1, AbsoluteReality 1.8.1, Juggernaut XL v9), and Ultra-Light GGUF — plus custom `.gguf`/`.safetensors` file import and custom URL downloads.
 - **Browse Online & Multi-Server Import**:
-  - Toggle between built-in catalogs (**Chub.ai**, **WyvernChat**, **RisuRealm**) or add your own custom server URL.
-  - Paste URLs from Chub.ai, Pygmalion.chat, RisuRealm, AICharacterCards, JanitorAI/JannyAI, GitHub, or any direct `.png` / `.json`.
+  - **All Sources** unified parallel search across **Chub.ai** (Characters, Lorebooks & Presets), **WyvernChat** (Characters & Lorebooks), **Pygmalion.chat**, **RisuRealm** (CharX V3 / PNG dynamic download), and **SillyTavern Official** presets — plus custom server URLs.
+  - Live debounced search, tag/genre filters, exclude tags, token-size filters, clickable card tags, and recent search history.
+  - Paste URLs from Chub.ai, Pygmalion.chat, RisuRealm, Perchance, JanitorAI/JannyAI, GitHub, or any direct `.png` / `.charx` / `.json`.
 - **Extensions & Smart Roleplay Context Summarization**:
   - Rolling incremental **Story Memory** enabled by default (Smart Roleplay, Concise Narrative, or Bullet Chronicles) — tracks plot events, relationships, promises/inventory, and current scene across long chats, with optional dedicated summary API connection, freeze toggle, manual edit/rebuild, and World Info scanning.
   - Built-in **Quick Replies**, **Regex Scripts**, and toggleable **Roleplay Modules** (RP Immersion Guard, Scene Status Tracker, plus custom JSON modules).

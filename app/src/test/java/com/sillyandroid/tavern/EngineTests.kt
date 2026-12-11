@@ -14,9 +14,12 @@ import com.sillyandroid.tavern.data.ChatSummary
 import com.sillyandroid.tavern.data.ConnectionProfile
 import com.sillyandroid.tavern.data.ExtensionSettings
 import com.sillyandroid.tavern.data.GenerationSettings
+import com.sillyandroid.tavern.data.ImageStylePreset
+import com.sillyandroid.tavern.data.LocalImageGenSettings
 import com.sillyandroid.tavern.data.Lorebook
 import com.sillyandroid.tavern.data.Message
 import com.sillyandroid.tavern.data.Persona
+import com.sillyandroid.tavern.data.Png
 import com.sillyandroid.tavern.data.PromptExtension
 import com.sillyandroid.tavern.data.Provider
 import com.sillyandroid.tavern.data.RegexScript
@@ -35,10 +38,15 @@ import com.sillyandroid.tavern.engine.PromptBuilder
 import com.sillyandroid.tavern.engine.PromptInput
 import com.sillyandroid.tavern.engine.RegexEngine
 import com.sillyandroid.tavern.engine.WorldInfo
+import com.sillyandroid.tavern.imagegen.ImageGenCatalog
+import com.sillyandroid.tavern.imagegen.LocalImageGenService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class EngineTests {
 
@@ -448,5 +456,85 @@ class EngineTests {
         val stdTokens = ContextSummarizer.summarizerOutputTokens(1500, isReasoningModel = false)
         val thinkTokens = ContextSummarizer.summarizerOutputTokens(1500, isReasoningModel = true)
         assertTrue("Reasoning headroom added ($thinkTokens > $stdTokens)", thinkTokens >= stdTokens + 2048)
+    }
+
+    @Test
+    fun charxArchiveImportExtractsCardAndIcon() {
+        val cardJson = """
+            {
+              "spec": "chara_card_v3",
+              "spec_version": "3.0",
+              "data": {
+                "name": "Aeron",
+                "description": "A silver-haired wanderer.",
+                "first_mes": "*She waves.*",
+                "assets": [{"type": "icon", "name": "main", "uri": "embeded://assets/icon/image/main.png"}]
+              }
+            }
+        """.trimIndent()
+        val fakePng = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zip ->
+            zip.putNextEntry(ZipEntry("card.json"))
+            zip.write(cardJson.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("assets/icon/image/main.png"))
+            zip.write(fakePng)
+            zip.closeEntry()
+        }
+        val bytes = baos.toByteArray()
+        assertTrue(CardIO.isZip(bytes))
+        val imported = CardIO.importAny(bytes, "aeron.charx")
+        assertEquals("Aeron", imported.character.name)
+        assertEquals("A silver-haired wanderer.", imported.character.description)
+        assertTrue(imported.avatarPng != null && Png.isPng(imported.avatarPng))
+    }
+
+    @Test
+    fun onlineImporterHandlesPresetsPerchanceAndHtmlCleanup() {
+        assertEquals(
+            "presets/statuotw/my-preset" to OnlineNamespace.PRESETS,
+            OnlineImporter.parseChubPath("https://chub.ai/presets/statuotw/my-preset"),
+        )
+        assertEquals(
+            "6903e991c90fd1dba52c036d917e99c6.gz",
+            OnlineImporter.parsePerchanceSlug("https://perchance.org/ai-character-chat?data=Advisor~6903e991c90fd1dba52c036d917e99c6.gz"),
+        )
+        assertEquals(
+            "Hello world & friends",
+            OnlineImporter.cleanText("<p style=\"color:red\">Hello <b>world</b> &amp; friends</p>"),
+        )
+    }
+
+    @Test
+    fun localImageGenCatalogAndPromptExtraction() {
+        assertTrue("Catalog has many downloadable models", ImageGenCatalog.builtinModels.size >= 12)
+        assertTrue("Snapdragon 8 Gen 5 picks included", ImageGenCatalog.builtinModels.any { it.recommendedForSnapdragon8Gen5 })
+        ImageGenCatalog.builtinModels.forEach { m ->
+            assertTrue("Model ${m.id} has files", m.files.isNotEmpty())
+            assertTrue("Model ${m.id} width aligned", m.defaultWidth % 64 == 0)
+            assertTrue("Model ${m.id} height aligned", m.defaultHeight % 64 == 0)
+            m.files.forEach { f ->
+                assertTrue("Model ${m.id} url is https", f.url.startsWith("https://huggingface.co/"))
+            }
+        }
+
+        val ch = Character(name = "Seraphina", description = "She has long silver hair and emerald eyes, wearing a midnight blue cloak.")
+        val scene = "*Seraphina steps onto the moonlit balcony and gazes out over the lantern-lit harbor.* \"It's quiet tonight.\""
+        val extracted = LocalImageGenService.extractLocalScenePrompt(ch, scene)
+        assertTrue(extracted.contains("Seraphina"))
+        assertTrue(extracted.contains("moonlit balcony"))
+
+        val finalPrompt = LocalImageGenService.buildFinalPrompt(
+            extracted,
+            LocalImageGenSettings(stylePreset = ImageStylePreset.ANIME, positivePrefix = "cinematic glow"),
+        )
+        assertTrue(finalPrompt.contains("anime illustration"))
+        assertTrue(finalPrompt.contains("cinematic glow"))
+
+        val msg = Message(name = "Seraphina", swipes = listOf("a", "b"), swipeId = 1).withImage("img_1.png", "moonlit harbor")
+        assertEquals("img_1.png", msg.imagePath)
+        assertEquals("moonlit harbor", msg.imagePrompt)
+        assertEquals("", msg.copy(swipeId = 0).imagePath)
     }
 }

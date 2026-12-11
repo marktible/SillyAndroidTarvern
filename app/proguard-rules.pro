@@ -9,3 +9,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Keep JNI native bridge & progress callback for local stable-diffusion.cpp engine
+-keep class com.sillyandroid.tavern.imagegen.LocalImageNative { *; }
+-keep interface com.sillyandroid.tavern.imagegen.NativeProgressCallback { *; }
+-keep class * implements com.sillyandroid.tavern.imagegen.NativeProgressCallback { *; }

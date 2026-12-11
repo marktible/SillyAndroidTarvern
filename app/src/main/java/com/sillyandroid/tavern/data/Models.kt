@@ -121,10 +121,16 @@ data class Message(
     val swipeId: Int = 0,
     /** Reasoning / thinking text per swipe. */
     val reasonings: List<String> = emptyList(),
+    /** Locally generated image filenames (under generated_images/) per swipe. */
+    val imagePaths: List<String> = emptyList(),
+    /** Visual prompts used for generated images per swipe. */
+    val imagePrompts: List<String> = emptyList(),
     val model: String = "",
 ) {
     val text: String get() = swipes.getOrElse(swipeId) { "" }
     val reasoning: String get() = reasonings.getOrElse(swipeId) { "" }
+    val imagePath: String get() = imagePaths.getOrElse(swipeId) { "" }
+    val imagePrompt: String get() = imagePrompts.getOrElse(swipeId) { "" }
 
     fun withText(t: String): Message = copy(swipes = swipes.toMutableList().also {
         if (swipeId in it.indices) it[swipeId] = t else it.add(t)
@@ -135,6 +141,16 @@ data class Message(
         while (list.size <= swipeId) list.add("")
         list[swipeId] = r
         return copy(reasonings = list)
+    }
+
+    fun withImage(fileName: String, prompt: String = ""): Message {
+        val imgs = imagePaths.toMutableList()
+        while (imgs.size <= swipeId) imgs.add("")
+        imgs[swipeId] = fileName
+        val prompts = imagePrompts.toMutableList()
+        while (prompts.size <= swipeId) prompts.add("")
+        prompts[swipeId] = prompt
+        return copy(imagePaths = imgs, imagePrompts = prompts)
     }
 }
 
@@ -526,6 +542,76 @@ data class ExtensionSettings(
     val promptExtensions: List<PromptExtension> = defaultPromptExtensions(),
 )
 
+/* ----------------------------------------------------------------------------------------------
+ * Local On-Device Image Generation (stable-diffusion.cpp Vulkan GPU + ARM64 CPU)
+ * -------------------------------------------------------------------------------------------- */
+
+enum class ImageGenTriggerMode(val label: String, val subtitle: String) {
+    MANUAL("Manual Choice", "Generate images when you tap Imagine, long-press a message, or type /img"),
+    AUTO_EVERY_REPLY("Auto Every Reply", "Automatically illustrate every AI message after it finishes"),
+    AUTO_EVERY_N("Auto Every N Replies", "Automatically generate a scene illustration every few AI turns"),
+}
+
+enum class ImageGenBackend(val label: String, val nativeCode: String, val subtitle: String) {
+    AUTO_VULKAN("Auto (Vulkan GPU)", "AUTO", "Uses Snapdragon Adreno GPU via Vulkan with CPU fallback"),
+    VULKAN_GPU("Vulkan GPU", "VULKAN_GPU", "Forces Adreno / Mali Vulkan compute shaders"),
+    CPU_NEON("ARM64 CPU", "CPU", "Uses ARMv8.2 FP16 + DotProd + I8MM CPU kernels"),
+}
+
+enum class ImagePromptMode(val label: String, val subtitle: String) {
+    LOCAL_FAST("Fast Offline Extractor", "Builds scene prompts locally with zero extra LLM tokens"),
+    LLM_DIRECTOR("Smart LLM Director", "Asks your active LLM to craft a vivid image prompt from the scene"),
+}
+
+enum class ImageStylePreset(val label: String, val positivePrefix: String, val negativeDefault: String) {
+    NONE("Model Default", "", "lowres, bad anatomy, bad hands, blurry, text, watermark, deformed"),
+    ANIME("Anime Illustration", "masterpiece, best quality, anime illustration, vibrant lighting, expressive eyes,", "lowres, bad anatomy, bad hands, worst quality, low quality, blurry, watermark, 3d, photo"),
+    CINEMATIC("Cinematic Photo", "cinematic film still, ultra detailed, natural lighting, shallow depth of field, photorealistic,", "cartoon, anime, drawing, lowres, bad anatomy, deformed, plastic skin, blurry, watermark"),
+    FANTASY("Fantasy Art", "epic fantasy digital painting, atmospheric lighting, intricate details, painterly,", "lowres, blurry, bad anatomy, modern objects, text, watermark, amateur"),
+    PORTRAIT("Character Portrait", "detailed upper body portrait, expressive face, soft rim lighting, sharp focus,", "lowres, bad anatomy, cropped head, extra fingers, blurry, watermark, text"),
+}
+
+@Serializable
+data class CustomImageModel(
+    val id: String = newId(),
+    val name: String = "",
+    val fileName: String = "",
+    val width: Int = 512,
+    val height: Int = 512,
+    val steps: Int = 16,
+    val cfgScale: Float = 5.0f,
+    val sampler: String = "euler_a",
+    val scheduler: String = "auto",
+)
+
+@Serializable
+data class LocalImageGenSettings(
+    val enabled: Boolean = false,
+    val triggerMode: ImageGenTriggerMode = ImageGenTriggerMode.MANUAL,
+    val autoEveryNReplies: Int = 2,
+    val activeModelId: String = "dreamshaper8_lcm",
+    val backend: ImageGenBackend = ImageGenBackend.AUTO_VULKAN,
+    val promptMode: ImagePromptMode = ImagePromptMode.LOCAL_FAST,
+    val stylePreset: ImageStylePreset = ImageStylePreset.ANIME,
+    val width: Int = 512,
+    val height: Int = 512,
+    val steps: Int = 6,
+    val cfgScale: Float = 1.8f,
+    val sampler: String = "lcm",
+    val scheduler: String = "auto",
+    val positivePrefix: String = "",
+    val negativePrompt: String = "lowres, bad anatomy, bad hands, blurry, text, watermark, deformed",
+    /** Optimized default for Snapdragon 8 Gen 5 (6-8 high-performance Oryon cores). */
+    val threads: Int = 6,
+    val flashAttn: Boolean = true,
+    val vaeTiling: Boolean = true,
+    val offloadParamsToCpu: Boolean = false,
+    val keepClipOnCpu: Boolean = true,
+    val enableMmap: Boolean = true,
+    val keepModelLoaded: Boolean = true,
+    val customModels: List<CustomImageModel> = emptyList(),
+)
+
 @Serializable
 data class CustomCatalogServer(
     val id: String = newId(),
@@ -541,6 +627,7 @@ data class AppSettings(
     val appearance: AppearanceSettings = AppearanceSettings(),
     val worldInfo: WorldInfoSettings = WorldInfoSettings(),
     val extensions: ExtensionSettings = ExtensionSettings(),
+    val imageGen: LocalImageGenSettings = LocalImageGenSettings(),
     val customCatalogServers: List<CustomCatalogServer> = emptyList(),
     val autoTitleChats: Boolean = true,
     val onboarded: Boolean = false,

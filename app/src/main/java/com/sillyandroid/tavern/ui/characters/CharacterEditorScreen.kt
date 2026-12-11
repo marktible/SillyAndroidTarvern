@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -68,6 +69,7 @@ import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.Images
 import com.sillyandroid.tavern.engine.AiCreateKind
 import com.sillyandroid.tavern.engine.AiCreatedItem
+import com.sillyandroid.tavern.imagegen.LocalImageGenService
 import com.sillyandroid.tavern.ui.components.AiCreatorSheet
 import com.sillyandroid.tavern.ui.components.CharacterAvatar
 import com.sillyandroid.tavern.ui.components.LabeledField
@@ -91,8 +93,10 @@ fun CharacterEditorScreen(
     var pendingAvatar by remember { mutableStateOf<ByteArray?>(null) }
     var tagsText by remember(characterId) { mutableStateOf(draft.tags.joinToString(", ")) }
     var showAiCreator by remember { mutableStateOf(false) }
+    var generatingAvatar by remember { mutableStateOf(false) }
 
     val lorebooks by Services.repo.lorebooks.collectAsState()
+    val settings by Services.repo.settings.collectAsState()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -170,8 +174,12 @@ fun CharacterEditorScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 36.dp),
         ) {
-            // Portrait avatar picker
-            Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+            // Portrait avatar picker + Local AI Portrait Generator
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Box(
                     Modifier
                         .size(124.dp)
@@ -195,6 +203,45 @@ fun CharacterEditorScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Default.CameraAlt, "Change avatar", tint = Color.White, modifier = Modifier.size(17.dp))
+                    }
+                }
+                if (Services.imageGen.isReady(settings.imageGen)) {
+                    OutlinedButton(
+                        enabled = !generatingAvatar,
+                        onClick = {
+                            generatingAvatar = true
+                            scope.launch {
+                                runCatching {
+                                    val prompt = LocalImageGenService.buildAvatarPrompt(draft)
+                                    Services.imageGen.generate(prompt, widthOverride = 512, heightOverride = 512)
+                                }.onSuccess { res ->
+                                    generatingAvatar = false
+                                    if (existing != null) {
+                                        Services.repo.saveCharacterAvatar(draft.id, res.pngBytes)
+                                        draft = Services.repo.character(draft.id) ?: draft
+                                    } else {
+                                        pendingAvatar = res.pngBytes
+                                        Services.repo.avatarFile(draft.id).writeBytes(res.pngBytes)
+                                        draft = draft.copy(avatarVersion = System.currentTimeMillis())
+                                    }
+                                    ctx.toast("Generated portrait locally (%.1fs)".format(res.elapsedMs / 1000f))
+                                }.onFailure { e ->
+                                    generatingAvatar = false
+                                    ctx.toast("Portrait failed: ${e.message}")
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        if (generatingAvatar) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Generating Portrait...")
+                        } else {
+                            Icon(Icons.Default.AutoAwesome, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Generate Local Portrait")
+                        }
                     }
                 }
             }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
@@ -132,6 +133,8 @@ fun MessageActionSheet(
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onCopy: () -> Unit,
+    onIllustrate: () -> Unit,
+    onRemoveImage: (() -> Unit)? = null,
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
     onBranch: () -> Unit,
@@ -152,6 +155,15 @@ fun MessageActionSheet(
             )
             SheetRow(Icons.Default.Edit, "Edit message", onClick = onEdit)
             SheetRow(Icons.Default.ContentCopy, "Copy text", onClick = onCopy)
+            SheetRow(
+                Icons.Default.Image,
+                if (message.imagePath.isNotBlank()) "Regenerate scene image" else "Illustrate this message",
+                "Generate an on-device image for this scene",
+                onClick = onIllustrate,
+            )
+            if (message.imagePath.isNotBlank() && onRemoveImage != null) {
+                SheetRow(Icons.Default.Delete, "Remove generated image", destructive = true, onClick = onRemoveImage)
+            }
             if (isLast && !message.isUser && !message.isNarrator) {
                 SheetRow(Icons.Default.Refresh, "Regenerate", onClick = onRegenerate)
             }
@@ -194,6 +206,7 @@ fun ChatToolsSheet(
     state: ChatUiState,
     onDismiss: () -> Unit,
     onSummary: () -> Unit,
+    onImageGenSettings: () -> Unit,
     onAuthorNote: () -> Unit,
     onChatHistory: () -> Unit,
     onNewChat: () -> Unit,
@@ -225,12 +238,20 @@ fun ChatToolsSheet(
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
+            val settings by Services.repo.settings.collectAsState()
+            val imgCfg = settings.imageGen
             SheetRow(
                 Icons.Default.Psychology,
                 "Story Memory (Summarize)",
                 if (meta.summary.content.isNotBlank()) "Covers ${meta.summary.summarizedUpTo} msgs • ~${Tokens.estimate(meta.summary.content)} tokens"
                 else "Auto-tracks plot, relationships & scene across long chats",
                 onClick = onSummary,
+            )
+            SheetRow(
+                Icons.Default.Image,
+                "Local Image Generation",
+                if (imgCfg.enabled) "${imgCfg.triggerMode.label} • ${imgCfg.width}×${imgCfg.height}" else "Off — download models & configure Vulkan GPU",
+                onClick = onImageGenSettings,
             )
             SheetRow(
                 Icons.Default.EditNote,

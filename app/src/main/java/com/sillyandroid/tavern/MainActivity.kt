@@ -57,6 +57,7 @@ import com.sillyandroid.tavern.ui.onboarding.SetupGuideScreen
 import com.sillyandroid.tavern.ui.settings.AppearanceScreen
 import com.sillyandroid.tavern.ui.settings.ConnectionsScreen
 import com.sillyandroid.tavern.ui.settings.ExtensionsScreen
+import com.sillyandroid.tavern.ui.settings.LocalImageGenScreen
 import com.sillyandroid.tavern.ui.settings.LorebookEditorScreen
 import com.sillyandroid.tavern.ui.settings.LorebooksScreen
 import com.sillyandroid.tavern.ui.settings.PersonasScreen
@@ -228,6 +229,7 @@ private fun TavernRoot() {
                         onOpenConnections = { nav.navigate("connections") },
                         onOpenPresets = { nav.navigate("presets") },
                         onOpenExtensions = { nav.navigate("extensions") },
+                        onOpenImageGen = { nav.navigate("local_image_gen") },
                         onOpenPersonas = { nav.navigate("personas") },
                         onOpenLorebooks = { nav.navigate("lorebooks") },
                         onOpenAppearance = { nav.navigate("appearance") },
@@ -266,6 +268,7 @@ private fun TavernRoot() {
                         onEditGroup = { id -> nav.navigate("group_edit?id=$id") },
                         onOpenConnections = { nav.navigate("connections") },
                         onOpenPresets = { nav.navigate("presets") },
+                        onOpenImageGen = { nav.navigate("local_image_gen") },
                     )
                 }
 
@@ -297,10 +300,11 @@ private fun TavernRoot() {
                 composable("presets") {
                     PresetsScreen(
                         onBack = { nav.popBackStack() },
-                        onOpenOnlineImport = { openOnlineImport("characters") },
+                        onOpenOnlineImport = { openOnlineImport("presets") },
                     )
                 }
                 composable("extensions") { ExtensionsScreen(onBack = { nav.popBackStack() }) }
+                composable("local_image_gen") { LocalImageGenScreen(onBack = { nav.popBackStack() }) }
                 composable("personas") { PersonasScreen(onBack = { nav.popBackStack() }) }
                 composable("lorebooks") {
                     LorebooksScreen(

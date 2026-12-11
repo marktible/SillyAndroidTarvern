@@ -33,6 +33,7 @@ class Repository(context: Context) {
     private val groupDir = File(root, "groups").apply { mkdirs() }
     private val chatDir = File(root, "chats").apply { mkdirs() }
     private val loreDir = File(root, "lorebooks").apply { mkdirs() }
+    val generatedImagesDir = File(root, "generated_images").apply { mkdirs() }
     private val settingsFile = File(root, "settings.json")
     private val personasFile = File(root, "personas.json")
     private val connectionsFile = File(root, "connections.json")
@@ -138,6 +139,13 @@ class Repository(context: Context) {
     fun character(id: String?): Character? = _characters.value.firstOrNull { it.id == id }
     fun avatarFile(characterId: String): File = File(avatarDir, "$characterId.png")
     fun personaAvatarFile(personaId: String): File = File(personaAvatarDir, "$personaId.png")
+    fun generatedImageFile(fileName: String): File = File(generatedImagesDir, fileName)
+
+    suspend fun saveGeneratedImage(png: ByteArray): String {
+        val name = "img_${System.currentTimeMillis()}_${newId().take(6)}.png"
+        io { generatedImageFile(name).writeBytes(png) }
+        return name
+    }
 
     suspend fun saveCharacter(c: Character) {
         _characters.update { list -> if (list.any { it.id == c.id }) list.map { if (it.id == c.id) c else it } else list + c }
