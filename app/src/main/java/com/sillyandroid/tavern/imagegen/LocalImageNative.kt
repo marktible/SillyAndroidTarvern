@@ -44,6 +44,16 @@ object LocalImageNative {
         }
     }
 
+    fun currentAvailableRamGb(context: Context): Float {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 4f
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        return if (mi.availMem > 0) mi.availMem / (1024f * 1024f * 1024f) else 4f
+    }
+
+    fun getLastLogsSafe(): String =
+        if (!isAvailable) loadError.orEmpty() else runCatching { nativeGetLastLogs() }.getOrDefault("")
+
     fun detectHardware(context: Context): DeviceHardwareInfo {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val mi = ActivityManager.MemoryInfo()
@@ -81,10 +91,10 @@ object LocalImageNative {
 
         val combined = "$socRaw $gpuDesc ${Build.BOARD} ${Build.HARDWARE}".lowercase()
         val isSnapdragon8 = combined.contains("adreno") && (
-            combined.contains("sm8850") || // Snapdragon 8 Elite Gen 5 / 8 Gen 5
-                combined.contains("sm8750") || // Snapdragon 8 Elite
-                combined.contains("sm8650") || // Snapdragon 8 Gen 3
-                combined.contains("sm8550") || // Snapdragon 8 Gen 2
+            combined.contains("sm8850") ||
+                combined.contains("sm8750") ||
+                combined.contains("sm8650") ||
+                combined.contains("sm8550") ||
                 combined.contains("840") ||
                 combined.contains("830") ||
                 combined.contains("750") ||
@@ -108,6 +118,8 @@ object LocalImageNative {
 
     external fun nativeDetectHardware(): String
 
+    external fun nativeGetLastLogs(): String
+
     external fun nativeLoadModel(
         modelPath: String,
         diffusionPath: String,
@@ -121,6 +133,9 @@ object LocalImageNative {
         offloadParamsToCpu: Boolean,
         keepClipOnCpu: Boolean,
         enableMmap: Boolean,
+        lowMemoryMode: Boolean,
+        maxRamGib: Float,
+        maxVramGib: Float,
     ): String
 
     external fun nativeGenerateRgb(

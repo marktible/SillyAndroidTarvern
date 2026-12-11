@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
@@ -71,7 +72,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -84,6 +88,7 @@ import com.sillyandroid.tavern.data.ImageStylePreset
 import com.sillyandroid.tavern.data.LocalImageGenSettings
 import com.sillyandroid.tavern.imagegen.ImageGenCatalog
 import com.sillyandroid.tavern.imagegen.LocalImageModelSpec
+import com.sillyandroid.tavern.imagegen.LocalImageNative
 import com.sillyandroid.tavern.imagegen.ModelCategory
 import com.sillyandroid.tavern.imagegen.ModelDownloadState
 import com.sillyandroid.tavern.ui.components.ConfirmDialog
@@ -130,8 +135,11 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
     var selectedTab by remember { mutableStateOf(ModelFilterTab.ALL) }
     var showCustomUrlDialog by remember { mutableStateOf(false) }
     var showTestSheet by remember { mutableStateOf(false) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+    var logsSnapshot by remember { mutableStateOf("") }
     var confirmDeleteSpec by remember { mutableStateOf<LocalImageModelSpec?>(null) }
     var importingLocal by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
 
     fun updateCfg(transform: (LocalImageGenSettings) -> LocalImageGenSettings) {
         scope.launch { Services.repo.updateSettings { it.copy(imageGen = transform(it.imageGen)) } }
@@ -266,10 +274,14 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         FilledTonalButton(
                             onClick = {
                                 val idealThreads = hw.cpuCores.coerceIn(4, 8)
+                                val lowMem = hw.totalRamGb <= 0f || hw.totalRamGb <= 14.5f
                                 updateCfg {
                                     it.copy(
                                         backend = ImageGenBackend.AUTO_VULKAN,
@@ -279,16 +291,18 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                                         offloadParamsToCpu = false,
                                         keepClipOnCpu = true,
                                         enableMmap = true,
-                                        keepModelLoaded = true,
+                                        lowMemoryMode = lowMem,
+                                        maxMemoryGb = 0f,
+                                        keepModelLoaded = !lowMem,
                                     )
                                 }
-                                ctx.toast("Applied Snapdragon 8 Gen 5 Vulkan GPU profile")
+                                ctx.toast("Applied Snapdragon 8 Gen 5 profile (${if (lowMem) "12GB Safe" else "High-RAM"})")
                             },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Icon(Icons.Default.Bolt, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Snapdragon 8 Gen 5 Profile", style = MaterialTheme.typography.labelMedium)
+                            Text("8 Gen 5 Profile", style = MaterialTheme.typography.labelMedium)
                         }
                         OutlinedButton(
                             onClick = {
@@ -300,6 +314,17 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Text("Free RAM", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                logsSnapshot = LocalImageNative.getLastLogsSafe()
+                                showLogsDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Default.Description, null, Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Logs", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -508,11 +533,23 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Sampler", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("auto", "lcm", "euler_a", "euler", "dpm++2m", "dpm++2s_a").forEach { s ->
+                        listOf("auto", "er_sde", "lcm", "euler_a", "euler", "dpm++2m", "dpm++2s_a").forEach { s ->
                             FilterChip(
                                 selected = cfg.sampler == s,
                                 onClick = { updateCfg { it.copy(sampler = s) } },
                                 label = { Text(s) },
+                            )
+                        }
+                    }
+                }
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Scheduler", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("auto", "smoothstep", "karras", "discrete", "beta", "sgm_uniform").forEach { sc ->
+                            FilterChip(
+                                selected = cfg.scheduler == sc,
+                                onClick = { updateCfg { it.copy(scheduler = sc) } },
+                                label = { Text(sc) },
                             )
                         }
                     }
@@ -557,6 +594,35 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                     help = "6–8 threads is ideal on Snapdragon 8 Gen 5 Oryon cores",
                     onChange = { v -> updateCfg { it.copy(threads = v.toInt()) } },
                 )
+                SwitchRow(
+                    title = "Sequential Low-RAM Mode (12GB Safe)",
+                    subtitle = "Streams weights from disk & unloads stages sequentially to prevent Android OOM crashes",
+                    checked = cfg.lowMemoryMode,
+                    onChange = { on -> updateCfg { it.copy(lowMemoryMode = on) } },
+                )
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Memory Budget Cap", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            0f to "Auto Safe",
+                            2.5f to "2.5 GB",
+                            3.5f to "3.5 GB",
+                            4.5f to "4.5 GB",
+                            6.0f to "6 GB",
+                        ).forEach { (gb, lbl) ->
+                            FilterChip(
+                                selected = kotlin.math.abs(cfg.maxMemoryGb - gb) < 0.05f,
+                                onClick = { updateCfg { it.copy(maxMemoryGb = gb) } },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                    Text(
+                        "Caps native RAM/VRAM usage so Android doesn't kill the app on 12GB phones",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 SwitchRow(
                     title = "Flash Attention",
                     subtitle = "Faster diffusion & lower GPU memory on Adreno Vulkan",
@@ -726,7 +792,8 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                                 runCatching { Services.imageGen.generate(prompt) }
                                     .onSuccess { res ->
                                         previewPng = res.pngBytes
-                                        statusLine = "Generated ${res.width}×${res.height} in %.1fs".format(res.elapsedMs / 1000f)
+                                        val note = res.usedFallbackNote?.let { " • $it" }.orEmpty()
+                                        statusLine = "Generated ${res.width}×${res.height} in %.1fs%s".format(res.elapsedMs / 1000f, note)
                                     }
                                     .onFailure { e -> errorText = e.message ?: "Generation failed" }
                             }
@@ -742,7 +809,20 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                 }
 
                 errorText?.let { err ->
-                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        TextButton(
+                            onClick = {
+                                logsSnapshot = LocalImageNative.getLastLogsSafe()
+                                showLogsDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        ) {
+                            Icon(Icons.Default.Description, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("View Native Logs")
+                        }
+                    }
                 }
 
                 previewPng?.let { bytes ->
@@ -764,6 +844,42 @@ fun LocalImageGenScreen(onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    // Native Engine Diagnostic Logs Dialog
+    if (showLogsDialog) {
+        val logBody = logsSnapshot.ifBlank { "No native engine logs recorded yet. Run a generation to capture logs." }
+        AlertDialog(
+            onDismissRequest = { showLogsDialog = false },
+            title = { Text("Native Engine Logs") },
+            text = {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        logBody,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(logBody))
+                        ctx.toast("Copied engine logs")
+                    },
+                ) { Text("Copy") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogsDialog = false }) { Text("Close") }
+            },
+        )
     }
 }
 

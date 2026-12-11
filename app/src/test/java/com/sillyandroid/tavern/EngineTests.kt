@@ -510,6 +510,9 @@ class EngineTests {
     fun localImageGenCatalogAndPromptExtraction() {
         assertTrue("Catalog has many downloadable models", ImageGenCatalog.builtinModels.size >= 12)
         assertTrue("Snapdragon 8 Gen 5 picks included", ImageGenCatalog.builtinModels.any { it.recommendedForSnapdragon8Gen5 })
+        assertTrue("Anima V1 Turbo AIO included", ImageGenCatalog.builtinModels.any { it.id == "anima_v1_turbo_aio" })
+        assertTrue("Animagine XL 4.0 Q4_K_S included", ImageGenCatalog.builtinModels.any { it.id == "animagine_xl_40_q4ks" })
+        assertTrue("Default settings enable 12GB-safe lowMemoryMode", LocalImageGenSettings().lowMemoryMode)
         ImageGenCatalog.builtinModels.forEach { m ->
             assertTrue("Model ${m.id} has files", m.files.isNotEmpty())
             assertTrue("Model ${m.id} width aligned", m.defaultWidth % 64 == 0)

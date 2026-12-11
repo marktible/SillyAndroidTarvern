@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -23,11 +24,49 @@ sd_ctx_t* g_ctx = nullptr;
 std::string g_loaded_key;
 std::atomic<bool> g_log_initialized{false};
 
+std::mutex g_log_mutex;
+std::deque<std::string> g_recent_logs;
+std::string g_last_error_log;
+constexpr size_t kMaxRecentLogs = 40;
+
 struct ProgressBridge {
     JNIEnv* env = nullptr;
     jobject callback = nullptr;
     jmethodID on_progress = nullptr;
 };
+
+void record_log_line(enum sd_log_level_t level, const char* text) {
+    if (!text) return;
+    std::string line(text);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+        line.pop_back();
+    }
+    if (line.empty()) return;
+
+    const char* prefix = "[I] ";
+    if (level == SD_LOG_WARN) prefix = "[W] ";
+    else if (level == SD_LOG_ERROR) prefix = "[E] ";
+    else if (level == SD_LOG_DEBUG || level == SD_LOG_VERBOSE) prefix = "[D] ";
+
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_recent_logs.size() >= kMaxRecentLogs) {
+        g_recent_logs.pop_front();
+    }
+    g_recent_logs.push_back(std::string(prefix) + line);
+    if (level == SD_LOG_ERROR) {
+        g_last_error_log = line;
+    }
+}
+
+void clear_last_error_log() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_last_error_log.clear();
+}
+
+std::string get_last_error_log() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return g_last_error_log;
+}
 
 void sd_android_log_cb(enum sd_log_level_t level, const char* text, void* /*data*/) {
     if (!text) return;
@@ -40,6 +79,9 @@ void sd_android_log_cb(enum sd_log_level_t level, const char* text, void* /*data
         case SD_LOG_ERROR:   prio = ANDROID_LOG_ERROR; break;
     }
     __android_log_print(prio, LOG_TAG, "%s", text);
+    if (level >= SD_LOG_INFO) {
+        record_log_line(level, text);
+    }
 }
 
 void ensure_logging() {
@@ -87,7 +129,7 @@ bool set_non_empty_str(sd_opt_t* opt, const char* key, const std::string& val, s
     sd_status_t st = sd_opt_set_string(opt, key, val.c_str());
     if (st != SD_STATUS_OK) {
         const char* e = sd_get_last_error();
-        err = std::string("Option ") + key + " failed: " + (e ? e : "error");
+        err = std::string("Option ") + key + "='" + val + "' failed: " + (e ? e : "error");
         return false;
     }
     return true;
@@ -141,8 +183,20 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeDetectHardware(
         LOGI("Detected GGML device #%zu: %s (%s)", i, name ? name : "?", desc ? desc : "?");
     }
 
-    // Simple pipe-delimited string: hasVulkan|vkDeviceName|gpuDesc|deviceCount
     ss << (has_vulkan ? "1" : "0") << "|" << vk_name << "|" << gpu_desc << "|" << count;
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeGetLastLogs(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    std::ostringstream ss;
+    for (const auto& line : g_recent_logs) {
+        ss << line << "\n";
+    }
     return env->NewStringUTF(ss.str().c_str());
 }
 
@@ -161,9 +215,13 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
     jboolean flashAttn,
     jboolean offloadParamsToCpu,
     jboolean keepClipOnCpu,
-    jboolean enableMmap
+    jboolean enableMmap,
+    jboolean lowMemoryMode,
+    jfloat maxRamGib,
+    jfloat maxVramGib
 ) {
     ensure_logging();
+    clear_last_error_log();
 
     const std::string modelPath = jstr_to_std(env, jModelPath);
     const std::string diffusionPath = jstr_to_std(env, jDiffusionPath);
@@ -173,11 +231,21 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
     const std::string llmPath = jstr_to_std(env, jLlmPath);
     const std::string backendMode = jstr_to_std(env, jBackendMode);
 
+    char ramBuf[32] = {0};
+    char vramBuf[32] = {0};
+    if (maxRamGib > 0.5f) {
+        std::snprintf(ramBuf, sizeof(ramBuf), "%.2f", static_cast<double>(maxRamGib));
+    }
+    if (maxVramGib > 0.5f) {
+        std::snprintf(vramBuf, sizeof(vramBuf), "%.2f", static_cast<double>(maxVramGib));
+    }
+
     std::ostringstream keySs;
     keySs << modelPath << "|" << diffusionPath << "|" << vaePath << "|" << clipLPath << "|"
           << t5xxlPath << "|" << llmPath << "|" << backendMode << "|" << nThreads << "|"
           << (flashAttn ? 1 : 0) << "|" << (offloadParamsToCpu ? 1 : 0) << "|"
-          << (keepClipOnCpu ? 1 : 0) << "|" << (enableMmap ? 1 : 0);
+          << (keepClipOnCpu ? 1 : 0) << "|" << (enableMmap ? 1 : 0) << "|"
+          << (lowMemoryMode ? 1 : 0) << "|" << ramBuf << "|" << vramBuf;
     const std::string configKey = keySs.str();
 
     std::lock_guard<std::mutex> lock(g_ctx_mutex);
@@ -214,22 +282,37 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
         if (flashAttn == JNI_TRUE) {
             sd_opt_set_bool(opt, "diffusion_flash_attn", true);
         }
+
+        // Android unified-memory safety: sequential component execution, no overlapping prefetch,
+        // no batched CFG double-buffer, and on-demand disk parameter streaming prevents Android lmkd OOM kills!
+        if (lowMemoryMode == JNI_TRUE) {
+            sd_opt_set_bool(opt, "run_once", true);
+            sd_opt_set_bool(opt, "disable_prefetch", true);
+            sd_opt_set_bool(opt, "batched_cfg", false);
+            sd_opt_set_int(opt, "conditioning_cache_size", 0);
+        }
+        if (ramBuf[0] != '\0') {
+            ok = ok && set_non_empty_str(opt, "max_ram", ramBuf, err);
+        }
+        if (vramBuf[0] != '\0') {
+            ok = ok && set_non_empty_str(opt, "max_vram", vramBuf, err);
+        }
     }
 
     // Backend selection: AUTO_VULKAN, VULKAN_GPU, CPU
     if (ok) {
         std::string vkDev = find_vulkan_device_name();
         if (backendMode == "CPU") {
-            sd_opt_set_string(opt, "backend", "CPU");
+            ok = ok && set_non_empty_str(opt, "backend", "CPU", err);
         } else if (backendMode == "VULKAN_GPU") {
             if (!vkDev.empty()) {
                 std::string spec = vkDev;
                 if (keepClipOnCpu == JNI_TRUE) {
                     spec += ",te=CPU";
                 }
-                sd_opt_set_string(opt, "backend", spec.c_str());
+                ok = ok && set_non_empty_str(opt, "backend", spec, err);
             } else {
-                sd_opt_set_string(opt, "backend", "CPU");
+                ok = ok && set_non_empty_str(opt, "backend", "CPU", err);
             }
         } else {
             // AUTO: use Vulkan0 if available, keep text encoder on CPU if requested
@@ -238,12 +321,17 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
                 if (keepClipOnCpu == JNI_TRUE) {
                     spec += ",te=CPU";
                 }
-                sd_opt_set_string(opt, "backend", spec.c_str());
+                ok = ok && set_non_empty_str(opt, "backend", spec, err);
             }
         }
 
-        if (offloadParamsToCpu == JNI_TRUE) {
-            sd_opt_set_string(opt, "params_backend", "CPU");
+        // Stream parameters from disk in low-memory mode (zero RAM double-buffering on Android UMA!)
+        if (ok) {
+            if (lowMemoryMode == JNI_TRUE) {
+                ok = ok && set_non_empty_str(opt, "params_backend", "disk", err);
+            } else if (offloadParamsToCpu == JNI_TRUE) {
+                ok = ok && set_non_empty_str(opt, "params_backend", "CPU", err);
+            }
         }
     }
 
@@ -252,7 +340,11 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
         sd_status_t st = sd_ctx_create(opt, &new_ctx);
         if (st != SD_STATUS_OK || !new_ctx) {
             const char* e = sd_get_last_error();
-            err = std::string("Failed to create SD context: ") + (e ? e : "unknown error");
+            std::string logErr = get_last_error_log();
+            err = std::string("Failed to create SD context: ") + (e && *e ? e : "unknown error");
+            if (!logErr.empty() && err.find(logErr) == std::string::npos) {
+                err += " | " + logErr;
+            }
             ok = false;
         }
     }
@@ -266,7 +358,8 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeLoadModel(
     g_ctx = new_ctx;
     g_loaded_key = configKey;
     const char* ver = sd_get_model_version_name(g_ctx);
-    LOGI("Loaded SD context (%s), backendMode=%s", ver ? ver : "Unknown", backendMode.c_str());
+    LOGI("Loaded SD context (%s), backendMode=%s, lowMem=%d, maxRam=%s, maxVram=%s",
+         ver ? ver : "Unknown", backendMode.c_str(), lowMemoryMode == JNI_TRUE ? 1 : 0, ramBuf, vramBuf);
     return env->NewStringUTF((std::string("OK:") + (ver ? ver : "Loaded")).c_str());
 }
 
@@ -288,6 +381,7 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeGenerateRgb(
     jobjectArray jOutInfo
 ) {
     ensure_logging();
+    clear_last_error_log();
 
     auto set_out_info = [&](const std::string& msg) {
         if (jOutInfo != nullptr && env->GetArrayLength(jOutInfo) > 0) {
@@ -344,10 +438,14 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeGenerateRgb(
     sd_opt_set_int(opt, "seed", static_cast<int64_t>(seed));
     sd_opt_set_int(opt, "batch_count", 1);
     if (!sampleMethod.empty() && sampleMethod != "auto") {
-        sd_opt_set_string(opt, "sample.method", sampleMethod.c_str());
+        if (sd_opt_set_string(opt, "sample.method", sampleMethod.c_str()) != SD_STATUS_OK) {
+            LOGW("Unsupported sampler '%s', falling back to auto", sampleMethod.c_str());
+        }
     }
     if (!scheduler.empty() && scheduler != "auto") {
-        sd_opt_set_string(opt, "sample.scheduler", scheduler.c_str());
+        if (sd_opt_set_string(opt, "sample.scheduler", scheduler.c_str()) != SD_STATUS_OK) {
+            LOGW("Unsupported scheduler '%s', falling back to auto", scheduler.c_str());
+        }
     }
     if (vaeTiling == JNI_TRUE) {
         sd_opt_set_bool(opt, "vae_tiling.enabled", true);
@@ -365,7 +463,11 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeGenerateRgb(
     }
     if (st != SD_STATUS_OK || !result || sd_result_get_image_count(result) == 0) {
         const char* e = sd_get_last_error();
-        std::string errMsg = e ? e : "Image generation failed";
+        std::string errMsg = (e && *e) ? std::string(e) : std::string("Image generation failed");
+        std::string logErr = get_last_error_log();
+        if (!logErr.empty() && errMsg.find(logErr) == std::string::npos) {
+            errMsg += " (" + logErr + ")";
+        }
         LOGE("sd_generate_image failed (status=%d): %s", static_cast<int>(st), errMsg.c_str());
         sd_result_free(result);
         set_out_info(errMsg);
@@ -410,7 +512,6 @@ Java_com_sillyandroid_tavern_imagegen_LocalImageNative_nativeCancel(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
-    // sd_cancel_generation is safe to call from another thread while generating!
     sd_ctx_t* ctx = g_ctx;
     if (ctx != nullptr) {
         sd_cancel_generation(ctx, SD_CANCEL_ALL);

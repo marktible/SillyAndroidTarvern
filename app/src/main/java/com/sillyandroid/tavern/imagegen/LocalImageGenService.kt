@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import com.sillyandroid.tavern.api.LlmClient
 import com.sillyandroid.tavern.data.Character
 import com.sillyandroid.tavern.data.GenerationSettings
+import com.sillyandroid.tavern.data.ImageGenBackend
 import com.sillyandroid.tavern.data.ImagePromptMode
 import com.sillyandroid.tavern.data.LocalImageGenSettings
 import com.sillyandroid.tavern.data.Repository
@@ -39,11 +40,13 @@ data class GeneratedImageResult(
     val width: Int,
     val height: Int,
     val elapsedMs: Long,
+    val usedFallbackNote: String? = null,
 )
 
 /**
  * Coordinates on-device image generation via `stable-diffusion.cpp` (Vulkan GPU / ARM64 CPU),
- * including automatic & manual scene prompt construction, progress streaming, and PNG persistence.
+ * with Android unified-memory protection (`run_once`, `params_backend=disk`, dynamic RAM/VRAM caps)
+ * and automatic safe fallback in `AUTO_VULKAN` mode if a mobile GPU driver rejects a shader or buffer.
  */
 class LocalImageGenService(
     private val context: Context,
@@ -78,6 +81,31 @@ class LocalImageGenService(
     }
 
     /**
+     * Computes a safe memory cap (GiB) for Android's unified RAM so Android's `lmkd` does not kill the app.
+     * On a 12 GB device with ~5 GB free, this yields ~3.5 GiB (letting sd.cpp stream weights from disk safely).
+     */
+    fun resolveSafeMemoryBudgetGib(cfg: LocalImageGenSettings): Pair<Float, Float> {
+        if (cfg.maxMemoryGb > 0.5f) {
+            return cfg.maxMemoryGb to cfg.maxMemoryGb
+        }
+        val totalGb = hardware.totalRamGb.takeIf { it > 0f } ?: 12f
+        val availGb = LocalImageNative.currentAvailableRamGb(context)
+        // Leave generous OS headroom (~1.6 GB) and never exceed ~42% of total device RAM on unified-memory phones
+        val byAvail = (availGb - 1.6f).coerceAtLeast(1.8f)
+        val byTotal = (totalGb * 0.42f).coerceIn(2.0f, 8.0f)
+        val safeCap = minOf(byAvail, byTotal).coerceIn(1.8f, 8.0f)
+        return safeCap to safeCap
+    }
+
+    private data class AttemptPlan(
+        val backendCode: String,
+        val flashAttn: Boolean,
+        val lowMemoryMode: Boolean,
+        val label: String,
+        val fallbackNote: String? = null,
+    )
+
+    /**
      * Generates an image on-device using the currently selected local model.
      * Saves the resulting PNG into [Repository.generatedImagesDir] and returns its metadata.
      */
@@ -94,9 +122,9 @@ class LocalImageGenService(
         }
         val cfg = repo.settings.value.imageGen
         val spec = activeModelSpec(cfg)
-            ?: throw IllegalStateException("No local image model selected. Open Settings -> Local Image Gen to choose one.")
+            ?: throw IllegalStateException("No local image model selected. Open Settings -> Local Image Generation to choose one.")
         if (!models.isInstalled(spec)) {
-            throw IllegalStateException("Model \"${spec.name}\" is not downloaded yet. Open Settings -> Local Image Gen to download it.")
+            throw IllegalStateException("Model \"${spec.name}\" is not downloaded yet. Open Settings -> Local Image Generation to download it.")
         }
 
         val finalPrompt = buildFinalPrompt(rawPrompt, cfg)
@@ -107,103 +135,147 @@ class LocalImageGenService(
         val cfgScale = cfg.cfgScale.coerceIn(0.5f, 15f)
         val actualSeed = if (seed >= 0L) seed else Random.nextLong(1L, Int.MAX_VALUE.toLong())
 
+        val checkpointPath = spec.files.firstOrNull { it.role == ModelFileRole.CHECKPOINT }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+        val diffusionPath = spec.files.firstOrNull { it.role == ModelFileRole.DIFFUSION_MODEL }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+        val vaePath = spec.files.firstOrNull { it.role == ModelFileRole.VAE }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+        val clipLPath = spec.files.firstOrNull { it.role == ModelFileRole.CLIP_L }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+        val t5Path = spec.files.firstOrNull { it.role == ModelFileRole.T5XXL }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+        val llmPath = spec.files.firstOrNull { it.role == ModelFileRole.LLM }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
+
+        // Force lowMemoryMode for multi-file or >3.5GB models on <=14GB phones to avoid lmkd crashes
+        val totalRam = hardware.totalRamGb.takeIf { it > 0f } ?: 12f
+        val effectiveLowMem = cfg.lowMemoryMode || (totalRam <= 14f && spec.totalSizeMb >= 3200)
+        val (maxRamGib, maxVramGib) = resolveSafeMemoryBudgetGib(cfg)
+
+        val attempts = buildList {
+            add(AttemptPlan(cfg.backend.nativeCode, cfg.flashAttn, effectiveLowMem, "Loading ${spec.name}..."))
+            if (cfg.backend == ImageGenBackend.AUTO_VULKAN) {
+                if (cfg.flashAttn) {
+                    add(
+                        AttemptPlan(
+                            backendCode = "AUTO",
+                            flashAttn = false,
+                            lowMemoryMode = true,
+                            label = "Retrying Vulkan (safe attention)...",
+                            fallbackNote = "Used Vulkan safe attention",
+                        )
+                    )
+                }
+                add(
+                    AttemptPlan(
+                        backendCode = "CPU",
+                        flashAttn = false,
+                        lowMemoryMode = true,
+                        label = "Vulkan failed — retrying on ARM64 CPU...",
+                        fallbackNote = "Fell back to ARM64 CPU",
+                    )
+                )
+            }
+        }
+
         genMutex.withLock {
             val t0 = System.currentTimeMillis()
+            var lastFailure: String = "Image generation failed"
             try {
-                _progress.value = ImageGenProgress(
-                    active = true,
-                    targetMessageId = targetMessageId,
-                    stage = "Loading ${spec.name}...",
-                    step = 0,
-                    totalSteps = steps,
-                    prompt = finalPrompt,
-                )
+                for (attempt in attempts) {
+                    _progress.value = ImageGenProgress(
+                        active = true,
+                        targetMessageId = targetMessageId,
+                        stage = attempt.label,
+                        step = 0,
+                        totalSteps = steps,
+                        prompt = finalPrompt,
+                    )
 
-                val checkpointPath = spec.files.firstOrNull { it.role == ModelFileRole.CHECKPOINT }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-                val diffusionPath = spec.files.firstOrNull { it.role == ModelFileRole.DIFFUSION_MODEL }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-                val vaePath = spec.files.firstOrNull { it.role == ModelFileRole.VAE }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-                val clipLPath = spec.files.firstOrNull { it.role == ModelFileRole.CLIP_L }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-                val t5Path = spec.files.firstOrNull { it.role == ModelFileRole.T5XXL }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-                val llmPath = spec.files.firstOrNull { it.role == ModelFileRole.LLM }?.let { models.fileFor(it.fileName).absolutePath }.orEmpty()
-
-                val loadRes = LocalImageNative.nativeLoadModel(
-                    modelPath = checkpointPath,
-                    diffusionPath = diffusionPath,
-                    vaePath = vaePath,
-                    clipLPath = clipLPath,
-                    t5xxlPath = t5Path,
-                    llmPath = llmPath,
-                    backendMode = cfg.backend.nativeCode,
-                    nThreads = cfg.threads.coerceIn(1, hardware.cpuCores.coerceAtLeast(4)),
-                    flashAttn = cfg.flashAttn,
-                    offloadParamsToCpu = cfg.offloadParamsToCpu,
-                    keepClipOnCpu = cfg.keepClipOnCpu,
-                    enableMmap = cfg.enableMmap,
-                )
-                if (loadRes.startsWith("ERR:")) {
-                    throw IllegalStateException(loadRes.removePrefix("ERR:").trim())
-                }
-
-                _progress.value = _progress.value.copy(stage = "Encoding prompt...")
-
-                val outInfo = arrayOfNulls<String>(1)
-                val callback = object : NativeProgressCallback {
-                    override fun onProgress(stage: String, detail: String, completed: Int, total: Int) {
-                        val label = when (stage.lowercase()) {
-                            "loading" -> "Loading weights..."
-                            "sampling" -> if (total > 0) "Step $completed/$total" else "Sampling..."
-                            "decoding", "vae" -> "Decoding image..."
-                            else -> detail.ifBlank { stage.replaceFirstChar { it.uppercase() } }
-                        }
-                        _progress.value = _progress.value.copy(
-                            stage = label,
-                            step = if (stage.equals("sampling", true)) completed else _progress.value.step,
-                            totalSteps = if (stage.equals("sampling", true) && total > 0) total else steps,
-                        )
+                    val loadRes = LocalImageNative.nativeLoadModel(
+                        modelPath = checkpointPath,
+                        diffusionPath = diffusionPath,
+                        vaePath = vaePath,
+                        clipLPath = clipLPath,
+                        t5xxlPath = t5Path,
+                        llmPath = llmPath,
+                        backendMode = attempt.backendCode,
+                        nThreads = cfg.threads.coerceIn(1, hardware.cpuCores.coerceAtLeast(4)),
+                        flashAttn = attempt.flashAttn,
+                        offloadParamsToCpu = cfg.offloadParamsToCpu || attempt.lowMemoryMode,
+                        keepClipOnCpu = cfg.keepClipOnCpu || attempt.lowMemoryMode,
+                        enableMmap = cfg.enableMmap,
+                        lowMemoryMode = attempt.lowMemoryMode,
+                        maxRamGib = maxRamGib,
+                        maxVramGib = maxVramGib,
+                    )
+                    if (loadRes.startsWith("ERR:")) {
+                        lastFailure = loadRes.removePrefix("ERR:").trim()
+                        LocalImageNative.nativeUnloadModel()
+                        continue
                     }
+
+                    _progress.value = _progress.value.copy(stage = "Encoding prompt...")
+
+                    val outInfo = arrayOfNulls<String>(1)
+                    val callback = object : NativeProgressCallback {
+                        override fun onProgress(stage: String, detail: String, completed: Int, total: Int) {
+                            val label = when (stage.lowercase()) {
+                                "loading" -> "Loading weights..."
+                                "sampling" -> if (total > 0) "Step $completed/$total" else "Sampling..."
+                                "decoding", "vae" -> "Decoding image..."
+                                else -> detail.ifBlank { stage.replaceFirstChar { it.uppercase() } }
+                            }
+                            _progress.value = _progress.value.copy(
+                                stage = label,
+                                step = if (stage.equals("sampling", true)) completed else _progress.value.step,
+                                totalSteps = if (stage.equals("sampling", true) && total > 0) total else steps,
+                            )
+                        }
+                    }
+
+                    val rgb = LocalImageNative.nativeGenerateRgb(
+                        prompt = finalPrompt,
+                        negativePrompt = finalNegative,
+                        width = w,
+                        height = h,
+                        steps = steps,
+                        cfgScale = cfgScale,
+                        seed = actualSeed,
+                        sampleMethod = cfg.sampler,
+                        scheduler = cfg.scheduler,
+                        vaeTiling = cfg.vaeTiling || attempt.lowMemoryMode,
+                        progressCallback = callback,
+                        outInfo = outInfo,
+                    )
+
+                    val info = outInfo[0].orEmpty()
+                    if (rgb == null) {
+                        if (info == "CANCELLED") throw CancellationException("Image generation cancelled")
+                        lastFailure = info.ifBlank { "Generation failed" }
+                        LocalImageNative.nativeUnloadModel()
+                        continue
+                    }
+
+                    _progress.value = _progress.value.copy(stage = "Saving PNG...")
+                    val dims = info.split('x').mapNotNull { it.toIntOrNull() }
+                    val outW = dims.getOrNull(0) ?: w
+                    val outH = dims.getOrNull(1) ?: h
+                    val channels = dims.getOrNull(2) ?: 3
+                    val png = rgbToPng(rgb, outW, outH, channels)
+                    val savedName = repo.saveGeneratedImage(png)
+
+                    if (!cfg.keepModelLoaded || attempt.lowMemoryMode) {
+                        LocalImageNative.nativeUnloadModel()
+                    }
+
+                    return@withLock GeneratedImageResult(
+                        fileName = savedName,
+                        pngBytes = png,
+                        prompt = finalPrompt,
+                        width = outW,
+                        height = outH,
+                        elapsedMs = System.currentTimeMillis() - t0,
+                        usedFallbackNote = attempt.fallbackNote,
+                    )
                 }
 
-                val rgb = LocalImageNative.nativeGenerateRgb(
-                    prompt = finalPrompt,
-                    negativePrompt = finalNegative,
-                    width = w,
-                    height = h,
-                    steps = steps,
-                    cfgScale = cfgScale,
-                    seed = actualSeed,
-                    sampleMethod = cfg.sampler,
-                    scheduler = cfg.scheduler,
-                    vaeTiling = cfg.vaeTiling,
-                    progressCallback = callback,
-                    outInfo = outInfo,
-                )
-
-                val info = outInfo[0].orEmpty()
-                if (rgb == null) {
-                    if (info == "CANCELLED") throw CancellationException("Image generation cancelled")
-                    throw IllegalStateException(info.ifBlank { "Generation failed" })
-                }
-
-                _progress.value = _progress.value.copy(stage = "Saving PNG...")
-                val dims = info.split('x').mapNotNull { it.toIntOrNull() }
-                val outW = dims.getOrNull(0) ?: w
-                val outH = dims.getOrNull(1) ?: h
-                val channels = dims.getOrNull(2) ?: 3
-                val png = rgbToPng(rgb, outW, outH, channels)
-                val savedName = repo.saveGeneratedImage(png)
-
-                if (!cfg.keepModelLoaded) {
-                    LocalImageNative.nativeUnloadModel()
-                }
-
-                GeneratedImageResult(
-                    fileName = savedName,
-                    pngBytes = png,
-                    prompt = finalPrompt,
-                    width = outW,
-                    height = outH,
-                    elapsedMs = System.currentTimeMillis() - t0,
-                )
+                throw IllegalStateException(lastFailure)
             } finally {
                 _progress.value = ImageGenProgress(active = false)
             }
@@ -279,7 +351,7 @@ class LocalImageGenService(
                 val sentences = src.split(Regex("(?<=[.!?])\\s+"))
                 val visualKeywords = listOf(
                     "hair", "eyes", "wear", "dress", "coat", "armor", "cloak", "tall", "short",
-                    "skin", "wings", "horns", "ears", "scar", "glasses", "uniform", "robe", "hair",
+                    "skin", "wings", "horns", "ears", "scar", "glasses", "uniform", "robe",
                     "blonde", "silver", "crimson", "emerald", "black", "white", "blue", "red", "violet",
                     "girl", "woman", "boy", "man", "elf", "knight", "mage", "android", "fox", "cat",
                 )
@@ -288,7 +360,6 @@ class LocalImageGenService(
                 "${c.name}, ${picked.take(160)}"
             }.orEmpty()
 
-            // Prefer narrated/action clauses (*...*) + clean prose over pure spoken dialogue
             val italics = Regex("\\*([^*]{8,220})\\*").findAll(sceneText).map { it.groupValues[1].trim() }.toList()
             val scenePart = if (italics.isNotEmpty()) {
                 italics.take(2).joinToString(", ")
